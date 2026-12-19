@@ -3,7 +3,7 @@ services:
     name: ikhp-tavlingsportal-test
     runtime: python
     plan: free
-    buildCommand: "python -m compileall -q server.py easyrecord.py webcalendar.py"
+    buildCommand: "pip install -r requirements.txt && PLAYWRIGHT_BROWSERS_PATH=0 python -m playwright install chromium --only-shell && python -m compileall -q server.py easyrecord.py webcalendar.py webcalendar_browser.py"
     startCommand: "python server.py"
     healthCheckPath: /health
     envVars:
@@ -24,4 +24,10 @@ services:
       - key: TRACK_HTML_SYNC
         value: "0"
       - key: WEBATHLETICS_HTML_SYNC
+        value: "0"
+      - key: WEB_JS_RENDER
+        value: "1"
+      - key: ROSTER_HTML_SYNC
+        value: "0"
+      - key: PLAYWRIGHT_BROWSERS_PATH
         value: "0"

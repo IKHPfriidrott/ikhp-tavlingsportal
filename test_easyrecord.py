@@ -192,11 +192,12 @@ class Test(unittest.TestCase):
                 self.assertEqual(result["added"],0)
             self.assertFalse(any(x["id"]==cid for x in call("/api/admin/competitions")[1]))
             item={"name":"Test Roster","date":"2027-04-04","regular_deadline":"2027-03-20","final_deadline":"2027-03-30","country":"SE","url":"https://meets.rosterathletics.com/test1","classes":[{"name":"F13","gender":"F","age":13,"events":[{"name":"60 m","fee":100,"late_fee":150}]}]}
-            self.assertEqual(call("/api/admin/import-roster",{"competitions":[item]})[1]["added"],1)
-            roster_id=next(x["id"] for x in call("/api/admin/competitions")[1] if x["name"]=="Test Roster")
-            self.assertEqual(call("/api/admin/exclude-competition/"+str(roster_id),{})[0],200)
-            self.assertEqual(call("/api/admin/import-roster",{"competitions":[dict(item,name="Roster nytt namn")]})[1]["skipped"],1)
-            self.assertFalse(any(x["id"]==roster_id for x in call("/api/admin/competitions")[1]))
+            with patch.object(er,"local_now",return_value=datetime(2027,1,4)):
+                self.assertEqual(call("/api/admin/import-roster",{"competitions":[item]})[1]["added"],1)
+                roster_id=next(x["id"] for x in call("/api/admin/competitions")[1] if x["name"]=="Test Roster")
+                self.assertEqual(call("/api/admin/exclude-competition/"+str(roster_id),{})[0],200)
+                self.assertEqual(call("/api/admin/import-roster",{"competitions":[dict(item,name="Roster nytt namn")]})[1]["skipped"],1)
+                self.assertFalse(any(x["id"]==roster_id for x in call("/api/admin/competitions")[1]))
         finally:http.shutdown();http.server_close();t.join()
     def test_migration(self):
         with server.connect() as c:
@@ -204,6 +205,7 @@ class Test(unittest.TestCase):
             # Simulate v17 columns missing, retain original data.
             c.execute("DROP INDEX easyrecord_code")
             c.execute("DROP INDEX webcalendar_code")
+            c.execute("DROP INDEX roster_web_code")
             for column in ("external_code","location_verified","easy_meta","excluded_at"):c.execute("ALTER TABLE competitions DROP COLUMN "+column)
         server.init()
         with server.connect() as c:self.assertEqual(c.execute("SELECT other_info FROM registrations WHERE id=1").fetchone()[0],"bevarad")

@@ -321,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as c:return self.json(200,public_settings(c))
         if p=="/api/competitions":
             with connect() as c:
-                rows=c.execute("SELECT * FROM competitions WHERE published=1 AND excluded_at IS NULL AND (source NOT IN ('EasyRecord','Track & Field','WebAthletics') OR location_verified=1) ORDER BY date").fetchall()
+                rows=c.execute("SELECT * FROM competitions WHERE published=1 AND excluded_at IS NULL AND (source NOT IN ('EasyRecord','Track & Field','WebAthletics','Roster Athletics (webb)') OR location_verified=1) ORDER BY date").fetchall()
             return self.json(200,[competition_public(x) for x in rows])
         if p.startswith("/api/public-entries/"):
             try:cid=int(p.rsplit("/",1)[1])
@@ -341,7 +341,7 @@ class Handler(BaseHTTPRequestHandler):
         if p=="/api/admin/easyrecord/status":
             if not self.require_admin():return
             with connect() as c:r=c.execute("SELECT value FROM settings WHERE key='easyrecord_last_success'").fetchone()
-            return self.json(200,dict(er.STATE,configured=er.configured(),last_success=r["value"] if r else None))
+            return self.json(200,dict(er.STATE,configured=er.configured(),last_success=r["value"] if r else None,window=er.import_window()))
         if p=="/api/admin/competitions":
             if not self.require_admin():return
             today=er.local_now().date().isoformat()
@@ -434,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:wc.sync(connect,key)
                     except Exception:pass
                 threading.Thread(target=run_web,daemon=True).start()
-                return self.json(202,{"message":"Synkronisering startad"})
+                return self.json(202,{"message":"Synkronisering startad","window":er.import_window()})
             if p.startswith("/api/admin/webcalendar/complete/"):
                 if not self.require_admin():return
                 cid=int(p.rsplit("/",1)[1])
@@ -476,8 +476,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200,{"message":"Autentisering och kalenderanrop lyckades","count":len(items)})
             if p=="/api/admin/easyrecord/sync":
                 if not self.require_admin():return
-                start=date.fromisoformat(data["fromDate"]);end=date.fromisoformat(data["toDate"])
-                if end<start or (end-start).days>366:raise ValueError("Välj högst 366 dagars intervall")
+                # Fixed server-side window; client dates cannot enlarge it.
+                start=er.local_now().date();end=er.import_end(start)
                 if not er.configured():raise ValueError("Ange EasyRecord-behörighet på servern")
                 if er.SYNC_LOCK.locked():return self.json(409,{"error":"Synkronisering pågår"})
                 def run():
@@ -485,18 +485,20 @@ class Handler(BaseHTTPRequestHandler):
                     except er.APIError as exc:er.STATE["message"]=str(exc)
                     except Exception:er.STATE["message"]="Synkronisering misslyckades"
                 threading.Thread(target=run,daemon=True).start()
-                return self.json(202,{"message":"Synkronisering startad"})
+                return self.json(202,{"message":"Synkronisering startad","window":er.import_window()})
             if p.startswith("/api/admin/easyrecord/location/"):
                 if not self.require_admin():return
                 cid=int(p.rsplit("/",1)[1])
                 with connect() as c:
-                    if not c.execute("UPDATE competitions SET location_verified=?,published=CASE WHEN ?=0 THEN 0 ELSE published END WHERE id=? AND source IN ('EasyRecord','Track & Field','WebAthletics') AND excluded_at IS NULL",(int(data.get("verified") is True),int(data.get("verified") is True),cid)).rowcount:raise ValueError("Tävlingen finns inte")
+                    if not c.execute("UPDATE competitions SET location_verified=?,published=CASE WHEN ?=0 THEN 0 ELSE published END WHERE id=? AND source IN ('EasyRecord','Track & Field','WebAthletics','Roster Athletics (webb)') AND excluded_at IS NULL",(int(data.get("verified") is True),int(data.get("verified") is True),cid)).rowcount:raise ValueError("Tävlingen finns inte")
                 return self.json(200,{"ok":True})
             if p=="/api/admin/import-roster":
                 if not self.require_admin():return
                 items=data.get("competitions",[])
+                if not items:raise ValueError("Ingen tävlingslista angiven. Välj en JSON-fil eller använd den automatiska webbimporten.")
                 if not isinstance(items,list) or len(items)>200:raise ValueError("Ange en lista med högst 200 tävlingar")
-                added=0;skipped=0
+                added=0;skipped=0;outside_window=0
+                today=er.local_now().date();end=er.import_end(today)
                 with connect() as c:
                     c.execute("BEGIN IMMEDIATE")
                     for item in items:
@@ -506,7 +508,10 @@ class Handler(BaseHTTPRequestHandler):
                             skipped+=1;continue
                         name=str(item.get("name","")).strip()
                         day=str(item.get("date", ""));regular=str(item.get("regular_deadline", ""));final=str(item.get("final_deadline", ""))
-                        for d in (day,regular,final):date.fromisoformat(d)
+                        start_day=date.fromisoformat(day)
+                        if not today<=start_day<=end:
+                            outside_window+=1;skipped+=1;continue
+                        for d in (regular,final):date.fromisoformat(d)
                         if not name or len(name)>200 or regular>final:raise ValueError("Felaktigt namn eller datum")
                         url=str(item.get("url", "")).strip()
                         parsed=urlparse(url)
@@ -520,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
                             skipped+=1;continue
                         c.execute("INSERT INTO competitions(name,date,regular_deadline,final_deadline,url,published,source,classes) VALUES(?,?,?,?,?,0,'Roster Athletics',?)",(name,day,regular,final,url,json.dumps(classes,ensure_ascii=False)))
                         added+=1
-                return self.json(200,{"added":added,"skipped":skipped})
+                return self.json(200,{"added":added,"skipped":skipped,"outside_window":outside_window})
             if p=="/api/admin/competitions":
                 if not self.require_admin():return
                 name=str(data["name"]).strip();date.fromisoformat(data["date"]);date.fromisoformat(data["regular_deadline"]);date.fromisoformat(data["final_deadline"])

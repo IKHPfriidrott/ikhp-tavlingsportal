@@ -1,5 +1,6 @@
 """Read-only EasyRecord calendar adapter (OpenAPI 0.6.0)."""
 import os, json, time, threading
+from calendar import monthrange
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -12,6 +13,14 @@ SYNC_LOCK = threading.Lock()
 STATE = {"running": False, "message": ""}
 def local_now():
     return datetime.now(TZ).replace(tzinfo=None)
+def import_end(today):
+    """Three calendar months, inclusive, clamped to the last day of the target month."""
+    year,idx=divmod(today.year*12+today.month-1+3,12)
+    month=idx+1
+    return date(year,month,min(today.day,monthrange(year,month)[1]))
+def import_window(today=None):
+    today=today or local_now().date()
+    return {"fromDate":today.isoformat(),"toDate":import_end(today).isoformat()}
 def configured():
     return bool(os.getenv("EASYRECORD_TOKEN") or (os.getenv("EASYRECORD_USERNAME") and os.getenv("EASYRECORD_PASSWORD")))
 class NoRedirect(HTTPRedirectHandler):
@@ -130,14 +139,17 @@ def sync(connect, start, end, client=None):
                 if not isinstance(code,str) or not code or not isinstance(name,str) or not name.strip():raise ValueError()
                 if code in seen:continue
                 seen.add(code)
+                day=date.fromisoformat(item["startDate"]).isoformat()
+                last=date.fromisoformat(item["endDate"]).isoformat()
+                if last<day:raise ValueError()
+                # Enforce the requested interval even if the supplier returns extra rows.
+                if not start<=day<=end:
+                    counts["skipped"]+=1;continue
                 # Organizer nationality is not event-location nationality.
                 # All SWE candidates require explicit local review before publication.
                 if item.get("countryShort")!="SWE":
                     with connect() as c:c.execute("UPDATE competitions SET location_verified=0,published=0 WHERE source='EasyRecord' AND external_code=?",(code,))
                     counts["skipped"]+=1;continue
-                day=date.fromisoformat(item["startDate"]).isoformat()
-                last=date.fromisoformat(item["endDate"]).isoformat()
-                if last<day:raise ValueError()
                 with connect() as c:
                     if excluded_match(c,"EasyRecord",code,name,day):
                         counts["skipped"]+=1;continue
@@ -185,7 +197,7 @@ def sync(connect, start, end, client=None):
         with connect() as c:
             for r in c.execute("SELECT id,external_code,date,easy_meta FROM competitions WHERE source='EasyRecord'").fetchall():
                 m=json.loads(r["easy_meta"])
-                if r["date"]<=end and (m.get("endDate") or r["date"])>=start and r["external_code"] not in seen:
+                if start<=r["date"]<=end and r["external_code"] not in seen:
                     c.execute("UPDATE competitions SET location_verified=0,published=0 WHERE id=?",(r["id"],))
             c.execute("INSERT OR REPLACE INTO settings VALUES('easyrecord_last_success',?)",(local_now().isoformat(),))
         STATE["message"]=(f"Synk klar: {counts['added']} nya, {counts['updated']} uppdaterade, {counts['skipped']} överhoppade, {counts['review']} behöver ortsgranskning, {counts['errors']} fel.")
@@ -205,7 +217,7 @@ def daily(connect):
                     r=c.execute("SELECT value FROM settings WHERE key='easyrecord_daily_attempt'").fetchone()
                     due=not r or r["value"]!=today.isoformat()
                     if due:c.execute("INSERT OR REPLACE INTO settings VALUES('easyrecord_daily_attempt',?)",(today.isoformat(),))
-                if due:sync(connect,today.isoformat(),(today+timedelta(days=365)).isoformat())
+                if due:sync(connect,today.isoformat(),import_end(today).isoformat())
         except Exception:
             STATE["message"]="Daglig synkronisering misslyckades. Testa anslutningen manuellt."
         time.sleep(60)

@@ -281,3 +281,100 @@ råa svar från live-webbplatserna. Före skarp drift måste riktiga HTML-svar,
 eventuell JavaScript-rendering, servervillkor, robots.txt, URL-struktur,
 datum/klassformat, specialgrenar och avgifter jämföras mot faktiska tävlingar.
 Ingen live-synk eller Render-driftsättning har utförts i denna session.
+
+## Version 23 – Felsökning av verkliga webbkalendrar
+
+Ersätter v22. Alla tidigare SQLite-tabeller och anmälningar behålls.
+V23 innehåller tre förbättringar baserade på faktisk visuell/DOM-inspektion
+av de offentliga webbplatserna den 19 december 2026.
+
+* Track & Field visar kommande tävlingar i HTML-kort (upcoming-banner),
+  med datum som 08–10 Jan eller Tuesday 22 December och engelsk rubrik
+  "Upcoming competitons". V22 sökte bara datum som YY-MM-DD och missade
+  därför kalenderkorten. V23 förstår korten, svenska/engelska månader,
+  dagens tävlingskort, årsskiften och gamla tabellrader. Detaljsidan
+  kontrolleras för svensk landskod innan import.
+* WebAthletics är en Angular-app som först visar navigeringen, därefter
+  hämtar och renderar kalendern med JavaScript. V23 försöker först läsa
+  HTML; vid saknad kalenderrubrik används Chromium för den publika sidan.
+  Kontroll av robots.txt, HTTPS och begränsning till tillåtna värdar görs
+  fortfarande. Ingen deltagarlista eller anmälningssida hämtas.
+  Offentliga tävlings-ID:n läses från länkar i kalenderkorten; program/avgifter
+  behöver fortsatt kompletteras. Klockslag som saknas antas 23:59:59.
+* Roster Athletics: v22 hade ENDAST en reservimport med JSON; tom ruta
+  gav "Unexpected end of JSON input". Den ger nu tydlig svensk uppmaning
+  att välja en komplett JSON-fil eller använda nya webbimportknappen.
+  En ny experimentell Chromium-import använder det publika landfiltret
+  Sweden och tävlingskorten på senaste resultatsidan; föregående sidor
+  måste kontrolleras manuellt om alla 15 kort är kommande. Endast kort
+  med Sweden, relevanta datum och ej inställda tävlingar väljs.
+  Öppnar tävlingsinfo samt Events, inte Registration, Participants,
+  Search eller startlistor. Klass och gren mappas bl.a. Senior → MS/KS,
+  U18 → P/F17, U20 → P/F19, 13 years → P/F13, veteransiffror när
+  formatet stöds. Multiple, mix, stafetter och ej öppna grenar ska
+  kompletteras/granskas manuellt. Pris i Events-tabellen visas som
+  källpris, inte som verifierad avgift (0 kr betyder inte nödvändigtvis
+  gratis: arrangören kan fakturera klubben). Alla avgifter behöver
+  bekräftas manuellt. Importerade poster sparas med källan "Roster
+  Athletics (webb)" för att skilja dem från tidigare JSON-import med
+  annan datamodell. Namn+datum, källa+ID och URL jämförs för dubbletter.
+  Kräver bekräftelse av svensk plats före publicering som övriga webbposter.
+  Roster kan ändra filterresultat, sidstruktur eller använda nätverksanrop
+  som säkerhetsreglerna inte tillåter; ingen behörighets- eller botspärr kringgås.
+
+### Render – viktigt vid uppgradering av redan skapad tjänst
+
+Filerna requirements.txt och webcalendar_browser.py måste följa med.
+I Settings → Build & Deploy → Build Command, kontrollera att följande
+kommando används (befintlig Render-tjänst behöver inte automatiskt ta
+över ändringar ur render.yaml):
+
+    pip install -r requirements.txt && PLAYWRIGHT_BROWSERS_PATH=0 python -m playwright install chromium --only-shell && python -m compileall -q server.py easyrecord.py webcalendar.py webcalendar_browser.py
+
+Start Command: python server.py (som tidigare).
+I Environment:
+
+    TRACK_HTML_SYNC=1
+    WEBATHLETICS_HTML_SYNC=1
+    ROSTER_HTML_SYNC=1
+    WEB_JS_RENDER=1
+    PLAYWRIGHT_BROWSERS_PATH=0
+
+Aktivera bara källor vars villkor tillåter automatisk hämtning.
+Chromium kräver extra RAM, systembibliotek och lagring: Render Free
+kan behöva en större instans eller anpassad Docker-runtime om Chromium
+inte går att starta. WEB_JS_RENDER=0 stänger av Chromium utan att
+påverka Track & Fields vanliga HTML-import eller EasyRecord.
+Render-miljöns Chromium-installation och live-synk är ännu inte testade.
+Använd i så fall JSON-reservimporten för Roster och komplettera manuellt.
+
+Efter deployment, tryck på respektive Hämta-knapp under Administration.
+Status visar hur många kandidater som hittats, HTTP-status, robots.txt-fel,
+timeout, Chromium-fel eller problem att tolka enskilt tävlings-ID.
+Om problemet kvarstår, kopiera hela det nya statusmeddelandet.
+Inga uppgifter eller hemligheter skickas med status. Vid HTTP 403/429
+eller blockerad robots.txt ska leverantören kontaktas; importen kringgår
+inte blockeringen. Avvakta inte enligt ett antaget "lyckat" resultat när
+loggen visar noll kandidater.
+
+### Tester
+
+Kör python -m unittest -v test_easyrecord.py test_webcalendar.py test_v23.py.
+19 lokala tester: tidigare API/SQLite-behörighets- och migrationsregressioner,
+HTML-fixturer efter observerad Track & Field-kortstruktur, årsskifte,
+WebAthletics renderade kort, Roster land/datum-/avgiftsvalidering och
+diagnostik. Offentliga sidor har inspekterats i webbläsare; den faktiska
+serverbaserade Playwright-importen och Render-byggmiljön har inte körts
+mot leverantörerna. Testerna är inte bevis på att en tjänst tillåter eller
+är åtkomlig för Render. Python och JavaScript syntaxkontrollerade.
+
+## Version 24 – rullande importperiod och källa i administrationen
+
+- Alla automatiska tävlingsimporter (EasyRecord, Track & Field, WebAthletics och Roster Athletics webb) samt Roster JSON-import begränsas till tävlingar med startdatum från dagens datum i svensk tid (Europe/Stockholm) till motsvarande datum tre kalendermånader senare, båda inklusive. Om slutmånaden saknar motsvarande dag används månadens sista dag. Exempel: 19 december 2026–19 mars 2027, eller 31 januari–30 april.
+- EasyRecords manuella och dagliga synkronisering använder samma fasta intervall. Den manuella importen har inga fria datumfält; servern tillämpar gränsen oavsett klientparametrar. Den aktuella perioden visas i administrationsdelen.
+- Tidigare sparade tävlingar utanför perioden hämtas inte på nytt och raderas inte. Historik, anmälningar, borttagna tävlingars spärrar och manuellt skapade tävlingar bevaras. En tävling som flyttas in i perioden kan uppdateras normalt.
+- Varje tävling i administrationslistan visar källsystem; där finns även ett källfilter. Roster Athletics via JSON skiljs från webbimporten. Manuella tävlingar och demodata märks också.
+- Ingen ny databasstruktur, miljövariabel eller Render-bygginställning krävs jämfört med v23. Befintlig beständig databas ska återanvändas. Ingen extern inskickning av anmälningar.
+- Testa lokalt: `python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py test_v24.py`. Testerna använder simulerade API-svar, HTML, lokala HTTP-anrop och tillfälliga databaser. Verifiering mot riktiga leverantörer och den publicerade Render-instansen återstår.
+
+Version 24:s tremånadersgräns ersätter äldre beskrivningar av importintervallet i denna README.
