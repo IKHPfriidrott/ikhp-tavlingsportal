@@ -90,7 +90,7 @@ def classes_from(events):
         name=name.strip(); gender={"Men":"P","Women":"F","Mix":"Mix"}.get(e.get("classGender"),"?")
         lo=e.get("classAgeMin"); hi=e.get("classAgeMax")
         age=hi if type(hi)==int and 1<=hi<125 else lo if type(lo)==int and lo>0 else None
-        if name.upper() in ("KS","MS"):age=None
+        if name.upper() in ("KS","MS","KVINNOR","MÄN"):age=None
         key=(name,gender,lo,hi)
         cl=groups.setdefault(key,{"name":name,"gender":gender,"age":age,"age_min":lo,"age_max":hi,"events":[]})
         extra=e.get("eventExtra")

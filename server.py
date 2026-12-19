@@ -40,6 +40,38 @@ def connect():
     c.row_factory=sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     return c
+def public_settings(c):
+    defaults={"youth_limit":"350","senior_limit":"280","bankgiro":BANKGIRO if BANKGIRO!="XXX-SSS" else "",
+              "reimbursement_url":"https://www.ikhp.se/foreningen/ersattningsblankett/"}
+    for key in defaults:
+        row=c.execute("SELECT value FROM settings WHERE key=?",("policy_"+key,)).fetchone()
+        if row:defaults[key]=row["value"]
+    return dict(defaults,youth_limit=int(defaults["youth_limit"]),senior_limit=int(defaults["senior_limit"]))
+def save_settings(c,data):
+    import re
+    vals={}
+    for key in ("youth_limit","senior_limit"):
+        v=data.get(key)
+        if type(v)!=int or not 0<=v<=100000:raise ValueError("Ange heltalsbelopp mellan 0 och 100 000 kr")
+        vals[key]=str(v)
+    bg=data.get("bankgiro","")
+    if not isinstance(bg,str):raise ValueError("Ogiltigt bankgiro")
+    bg=bg.strip()
+    if bg and not re.fullmatch(r"[0-9]{3,4}-[0-9]{4}",bg):raise ValueError("Ange bankgiro som 123-4567 eller 1234-5678, eller lämna tomt")
+    vals["bankgiro"]=bg
+    url=data.get("reimbursement_url","")
+    if not isinstance(url,str) or len(url)>2048 or any(x.isspace() for x in url):raise ValueError("Ogiltig länk till ersättningsblanketten")
+    u=urlparse(url)
+    if u.scheme!="https" or not u.hostname or u.username or u.password:raise ValueError("Ange en giltig HTTPS-länk till ersättningsblanketten")
+    vals["reimbursement_url"]=url
+    password=data.get("new_club_password","")
+    if not isinstance(password,str) or len(password)>128 or (password and (len(password)<8 or not password.strip())):
+        raise ValueError("Nytt anmälningslösenord måste ha 8–128 tecken, eller lämnas tomt")
+    for key,val in vals.items():c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",("policy_"+key,val))
+    if password:c.execute("INSERT OR REPLACE INTO settings VALUES('club_hash',?)",(hash_pw(password),))
+    return public_settings(c)
+def senior_class(name):
+    return {"KVINNOR":"KS","MÄN":"MS","KS":"KS","MS":"MS"}.get(str(name).strip().upper(),"")
 def init():
     Path(DB).parent.mkdir(parents=True,exist_ok=True)
     with connect() as c:
@@ -121,8 +153,11 @@ def send_mail(reg,comp):
            f"Efteranmälningsavgift: {reg['late_surcharge']} kr",
            f"Total anmälningsavgift: {reg['total']} kr","",
            "IKHP står för ordinarie anmälningsavgift."]
+    with connect() as c:policy=public_settings(c)
+    lines+=[f"Ordinarie avgift ersätts enligt klubbens regelverk (upp till {policy['youth_limit']} kr för ungdomar/juniorer och {policy['senior_limit']} kr för seniorer per dag och tävling)."]
     if reg["late_surcharge"]:
-        lines+=["",f"IKHP står för ordinarie avgift. Efteranmälningsavgiften på {reg['late_surcharge']} kr ska betalas in till IKHP:s bankgiro {BANKGIRO}. Ange efteranmälan + namn på inbetalningen."]
+        bank=policy["bankgiro"] or "enligt instruktion från IKHP"
+        lines+=["",f"IKHP står för ordinarie avgift. Efteranmälningsavgiften på {reg['late_surcharge']} kr ska betalas in till IKHP:s bankgiro {bank}. Ange efteranmälan + namn på inbetalningen."]
     lines+=["","Anmälan är mottagen av IKHP men ännu inte nödvändigtvis registrerad hos tävlingsarrangören.","","IKHP Huskvarna Friidrott"]
     msg.set_content("\n".join(lines))
     if SMTP_SSL:
@@ -152,7 +187,8 @@ def validate_competition_classes(classes):
         upper=name.upper()
         if not name or upper in seen:raise ValueError("Ogiltig eller dubblerad klass")
         seen.add(upper)
-        expected="P" if upper=="MS" else "F" if upper=="KS" else None
+        senior=senior_class(name)
+        expected="P" if senior=="MS" else "F" if senior=="KS" else None
         if cl.get("gender") not in ("F","P") or (expected and cl["gender"]!=expected):
             raise ValueError("MS måste vara pojke/man och KS flicka/kvinna")
         if expected:
@@ -181,7 +217,7 @@ def valid_class(cl, gender, birth, year, classes=None):
     Ages 35+: offered classes up to own age.
     MS/KS: always permitted for matching gender.
     """
-    name=str(cl.get("name","")).strip().upper()
+    name=senior_class(cl.get("name",""))
     expected="F" if name=="KS" else "P" if name=="MS" else cl.get("gender")
     if expected!=gender or cl.get("gender")!=gender:return False
     if year-birth<0:return False
@@ -195,7 +231,7 @@ def valid_class(cl, gender, birth, year, classes=None):
     if age>=23:return 23<=target<=age
     available=[]
     for item in (classes or [cl]):
-        if item.get("gender")!=gender or str(item.get("name","")).upper() in ("MS","KS"):continue
+        if item.get("gender")!=gender or senior_class(item.get("name","")):continue
         try:n=int(item.get("age",0))
         except (ValueError,TypeError):continue
         if age<=n<=22:available.append(n)
@@ -235,6 +271,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Content-Length",str(len(b)));self.end_headers();self.wfile.write(b);return
         if p=="/api/me":return self.json(200,{"admin":self.admin(),"smtp_ready":False,"external_ready":False,"test_mode":True})
+        if p in ("/api/settings","/api/admin/settings"):
+            if p.startswith("/api/admin/") and not self.require_admin():return
+            with connect() as c:return self.json(200,public_settings(c))
         if p=="/api/competitions":
             with connect() as c:
                 rows=c.execute("SELECT * FROM competitions WHERE published=1 AND (source!='EasyRecord' OR location_verified=1) ORDER BY date").fetchall()
@@ -290,6 +329,10 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:sessions.pop(self.token(),None)
                 self.send_response(200);self.send_header("Set-Cookie","ikhp_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/")
                 self.send_header("Content-Type","application/json");self.end_headers();self.wfile.write(b'{"ok":true}');return
+            if p=="/api/admin/settings":
+                if not self.require_admin():return
+                with connect() as c:result=save_settings(c,data)
+                return self.json(200,result)
             if p=="/api/register":
                 cid=int(data["competition_id"]);name=str(data["name"]).strip();email=str(data["email"]).strip()
                 birth=int(data["birth_year"]);gender=str(data["gender"]);klass=str(data["class_name"])

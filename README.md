@@ -174,3 +174,12 @@ Med riktiga behörigheter återstår att kontrollera:
 - leverantörens användningsvillkor för automatisk hämtning och återpublicering.
 
 Kända avgränsningar: Ingen automatisk extern inskickning eller e-post i testmiljön. Roster Athletics behåller JSON-importen från tidigare version; Fristart är inte anslutet. Historiska README-noteringar beskriver äldre versioner, inte nuvarande extern vidareanmälan.
+
+## Version 19 – Gemensamma inställningar
+
+Under Administration → Inställningar finns redigerbara belopp per dag och tävling (ungdomar/juniorer och seniorer), länk till ersättningsblankett, bankgiro och gemensamt anmälningslösenord.
+Standardvärdena för ersättning är 350 respektive 280 kr. Bankgiro använder tidigare miljövariabel IKHP_BANKGIRO om den finns, annars tomt. Ersättningslänken är IKHP:s befintliga blankett. Inställningar sparas i befintliga SQLite-tabellen settings, med separata nycklar; anmälningslösenordet sparas saltat och hashat (inte i klartext) och visas aldrig i API-svar. Nytt lösenord har minst 8 tecken. Tomma lösenordsfält behåller det gamla lösenordet. IKHP_CLUB_PASSWORD i Render är fortfarande initialt lösenord för en ny databas; en ändring i administrationen gäller den befintliga databasen och ändrar inte miljövariabeln. Administratörslösenord och externa API-hemligheter stannar i miljövariabler.
+Ersättningsbeloppen styr informationstexterna för egen och intern anmälan samt den förberedda e-postbekräftelsen. Ingen automatisk utbetalning eller förändring av sparade anmälningsavgifter sker. Faktiska tävlingsavgifter hämtas och beräknas som tidigare; eventuell ersättning bedöms enligt klubbens regelverk. E-post är fortsatt avstängd i testmiljön.
+Kvinnor och KS respektive Män och MS behandlas som samma öppna seniorkategori vid import, klassförslag och validering. Originalnamnen bevaras i tävlingsprogram och anmälningar så att historik och erbjudna grenar inte skrivs om. Äldre tävlingsprogram behöver inte importeras om för att den nya klassvalideringen ska gälla.
+Alla åtta automatiska tester i test_easyrecord.py har körts med simulerade API-svar och tillfällig SQLite. Nytt: senioralias, spärr mot obehöriga inställningsändringar, validering, beständighet och byte av lösenord. Ingen verklig Render- eller EasyRecord-driftsättning har genomförts.
+Ta backup av databasfilen före deployment. Om Render raderar en temporär databas kan ändrade inställningar och lösenord gå förlorade.

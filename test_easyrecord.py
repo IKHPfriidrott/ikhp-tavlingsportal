@@ -79,6 +79,50 @@ class Test(unittest.TestCase):
             self.assertEqual(call("/api/register",data)[0],400)
             self.assertEqual(call("/api/admin/send/1",{})[0],404)
         finally:http.shutdown();http.server_close();t.join()
+    def test_senior_aliases(self):
+        for name,gender,api_gender in [("Kvinnor","F","Women"),("Män","P","Men"),("KS","F","Women"),("MS","P","Men")]:
+            cl=er.classes_from([dict(EVENT,className=name,classGender=api_gender,classAgeMin=23,classAgeMax=125)])[0]
+            self.assertIsNone(cl["age"])
+            for age in (10,15,20,22,25,40,70):
+                self.assertTrue(server.valid_class(cl,gender,2027-age,2027,[cl]))
+                self.assertFalse(server.valid_class(cl,"P" if gender=="F" else "F",2027-age,2027,[cl]))
+            server.validate_competition_classes([{"name":name,"gender":gender,"age":None,"events":[{"name":"100 m","fee":100,"late_fee":150}]}])
+    def test_settings_access_persistence_and_password(self):
+        http=server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
+        t=threading.Thread(target=http.serve_forever,daemon=True);t.start()
+        base="http://127.0.0.1:"+str(http.server_port)
+        cookie=""
+        def call(path,body=None):
+            req=Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json","Cookie":cookie})
+            try:
+                with urlopen(req,timeout=5) as r:return r.status,json.load(r),r.headers
+            except HTTPError as r:return r.code,json.load(r),r.headers
+        settings={"youth_limit":425,"senior_limit":325,"bankgiro":"123-4567","reimbursement_url":"https://www.ikhp.se/test/","new_club_password":"new-club-test"}
+        try:
+            self.assertEqual(call("/api/settings")[1]["youth_limit"],350)
+            self.assertEqual(call("/api/admin/settings")[0],403)
+            self.assertEqual(call("/api/admin/settings",settings)[0],403)
+            status,_,headers=call("/api/login",{"password":"admin-test"});self.assertEqual(status,200)
+            cookie=headers["Set-Cookie"].split(";")[0]
+            self.assertEqual(call("/api/admin/settings",dict(settings,youth_limit=-1))[0],400)
+            self.assertEqual(call("/api/admin/settings",dict(settings,reimbursement_url="javascript:alert(1)"))[0],400)
+            self.assertEqual(call("/api/admin/settings",dict(settings,new_club_password="short"))[0],400)
+            self.assertEqual(call("/api/admin/settings",settings)[0],200)
+            public=call("/api/settings")[1];self.assertEqual(public["youth_limit"],425);self.assertEqual(public["senior_limit"],325)
+            self.assertEqual(set(public),{"youth_limit","senior_limit","bankgiro","reimbursement_url"})
+            self.assertNotIn("new-club-test",json.dumps(public))
+            server.init()
+            self.assertEqual(call("/api/settings")[1],public)
+            with server.connect() as c:
+                stored=c.execute("SELECT value FROM settings WHERE key='club_hash'").fetchone()["value"]
+                self.assertTrue(server.verify("new-club-test",stored));self.assertFalse(server.verify("club-test",stored))
+            self.assertEqual(call("/api/admin/settings",dict(settings,new_club_password=""))[0],200)
+            with server.connect() as c:self.assertEqual(c.execute("SELECT value FROM settings WHERE key='club_hash'").fetchone()["value"],stored)
+            # Actual registration accepts changed password; former password is rejected.
+            data={"competition_id":1,"name":"Test","birth_year":2012,"gender":"F","email":"test@example.invalid","class_name":"F15","events":["100 m"],"other_info":"","club_password":"club-test","publication_ack":True}
+            self.assertEqual(call("/api/register",data)[0],403)
+            self.assertEqual(call("/api/register",dict(data,club_password="new-club-test"))[0],201)
+        finally:http.shutdown();http.server_close();t.join()
     def test_migration(self):
         with server.connect() as c:
             c.execute("UPDATE registrations SET other_info='bevarad' WHERE id=1")
