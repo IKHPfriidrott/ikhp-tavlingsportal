@@ -113,7 +113,7 @@ def migrate(c):
 def excluded_match(c, source, code, name, day, url=""):
     """Keep excluded competition identities in the original row, preserving history."""
     return c.execute("""SELECT 1 FROM competitions WHERE excluded_at IS NOT NULL AND (
-      (source='EasyRecord' AND ?='EasyRecord' AND external_code=?)
+      (source=? AND external_code=?)
       OR (source='Roster Athletics' AND ?='Roster Athletics' AND url!='' AND url=?)
       OR (name=? COLLATE NOCASE AND date=?)) LIMIT 1""",(source,code,source,url,name,day)).fetchone() is not None
 def sync(connect, start, end, client=None):

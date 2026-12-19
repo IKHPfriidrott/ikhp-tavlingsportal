@@ -1,5 +1,5 @@
 import os, tempfile, unittest, json, sqlite3, threading
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -71,14 +71,39 @@ class Test(unittest.TestCase):
             self.assertEqual(call("/api/admin/competition/"+str(cid),{"published":True})[0],200)
             self.assertTrue(any(x["id"]==cid for x in call("/api/competitions")[1]))
             data={"competition_id":cid,"name":"Test","birth_year":2012,"gender":"F","email":"test@example.invalid","class_name":"F15","events":["100 m"],"other_info":"Samåkning","club_password":"club-test","publication_ack":True,"quoted_total":200}
-            with patch.object(er,"local_now",return_value=datetime(2027,5,8,12)):
-                self.assertEqual(call("/api/register",dict(data,quoted_total=125))[0],400)
-                status,resp,_=call("/api/register",data);self.assertEqual(status,201);self.assertEqual(resp["late_surcharge"],75)
+            with patch.object(er,"local_now",return_value=datetime(2027,5,7,11,59,58)), patch.object(server,"deadline_now",return_value=datetime(2027,5,7,9,59,58,tzinfo=timezone.utc)):
+                row=next(x for x in call("/api/competitions")[1] if x["id"]==cid)
+                self.assertEqual(row["internal_label"],"2027-05-07 kl. 11:59:59")
+                self.assertEqual(row["internal_status"],"open")
+                self.assertEqual(row["entry_url"],BASE["urlEntry"])
+                self.assertEqual(call("/api/register",data)[0],400)
+                status,resp,_=call("/api/register",dict(data,quoted_total=125));self.assertEqual(status,201);self.assertEqual(resp["late_surcharge"],0)
+            for instant in (datetime(2027,5,7,9,59,59,tzinfo=timezone.utc),datetime(2027,5,8,10,tzinfo=timezone.utc)):
+                with patch.object(server,"deadline_now",return_value=instant):
+                    row=next(x for x in call("/api/competitions")[1] if x["id"]==cid)
+                    self.assertEqual(row["internal_status"],"closed")
+                    code,resp,_=call("/api/register",dict(data,quoted_total=125))
+                    self.assertEqual(code,409);self.assertEqual(resp["code"],"internal_closed")
             self.assertEqual(call("/api/public-entries/"+str(cid))[1][0]["other_info"],"Samåkning")
             call("/api/admin/self-registration/"+str(cid),{"self_registration":True})
             self.assertEqual(call("/api/register",data)[0],400)
             self.assertEqual(call("/api/admin/send/1",{})[0],404)
         finally:http.shutdown();http.server_close();t.join()
+    def test_internal_deadlines(self):
+        manual={"source":"Manuell","regular_deadline":"2027-04-04","final_deadline":"2027-04-06","url":"https://example.invalid/meet"}
+        d=server.deadline_info(manual,datetime(2027,4,3,21,59,58,tzinfo=timezone.utc))
+        self.assertEqual(d["internal_label"],"2027-04-03 kl. 23:59:59")
+        self.assertEqual(d["ordinary_label"],"2027-04-04 kl. 23:59:59")
+        self.assertEqual(d["final_label"],"2027-04-06 kl. 23:59:59")
+        self.assertEqual(d["internal_status"],"open")
+        self.assertEqual(server.deadline_info(manual,datetime(2027,4,3,21,59,59,tzinfo=timezone.utc))["internal_status"],"closed")
+        # Summer-time transition: exactly 24 elapsed hours, not merely previous calendar day.
+        easy={"source":"EasyRecord","easy_meta":{"lastOrdinaryEntry":"2027-03-28 15:00:00","urlEntry":"https://easyrecord.se/entry?c=test"},"url":"https://example.invalid"}
+        d=server.deadline_info(easy,datetime(2027,3,27,12,tzinfo=timezone.utc))
+        self.assertEqual(d["internal_label"],"2027-03-27 kl. 14:00:00")
+        self.assertEqual(d["entry_url"],easy["easy_meta"]["urlEntry"])
+        self.assertEqual(server.deadline_info(dict(easy,easy_meta={}))["internal_status"],"unknown")
+        self.assertEqual(server.deadline_info(dict(manual,self_registration=1))["internal_status"],"self")
     def test_senior_aliases(self):
         for name,gender,api_gender in [("Kvinnor","F","Women"),("Män","P","Men"),("KS","F","Women"),("MS","P","Men")]:
             cl=er.classes_from([dict(EVENT,className=name,classGender=api_gender,classAgeMin=23,classAgeMax=125)])[0]
@@ -121,7 +146,10 @@ class Test(unittest.TestCase):
             # Actual registration accepts changed password; former password is rejected.
             data={"competition_id":1,"name":"Test","birth_year":2012,"gender":"F","email":"test@example.invalid","class_name":"F15","events":["100 m"],"other_info":"","club_password":"club-test","publication_ack":True}
             self.assertEqual(call("/api/register",data)[0],403)
-            self.assertEqual(call("/api/register",dict(data,club_password="new-club-test"))[0],201)
+            with patch.object(server,"deadline_now",return_value=datetime(2027,1,1,tzinfo=timezone.utc)):
+                self.assertEqual(call("/api/register",dict(data,club_password="new-club-test"))[0],201)
+            with patch.object(server,"deadline_now",return_value=datetime(2027,6,1,tzinfo=timezone.utc)):
+                self.assertEqual(call("/api/register",dict(data,club_password="new-club-test"))[0],409)
         finally:http.shutdown();http.server_close();t.join()
     def test_exclusion_sorting_and_resync(self):
         self.sync();cid=self.row()["id"]
@@ -175,6 +203,7 @@ class Test(unittest.TestCase):
             c.execute("UPDATE registrations SET other_info='bevarad' WHERE id=1")
             # Simulate v17 columns missing, retain original data.
             c.execute("DROP INDEX easyrecord_code")
+            c.execute("DROP INDEX webcalendar_code")
             for column in ("external_code","location_verified","easy_meta","excluded_at"):c.execute("ALTER TABLE competitions DROP COLUMN "+column)
         server.init()
         with server.connect() as c:self.assertEqual(c.execute("SELECT other_info FROM registrations WHERE id=1").fetchone()[0],"bevarad")

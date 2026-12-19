@@ -191,3 +191,93 @@ Varje tävling har knappen **Ta bort från listan**. Efter bekräftelse avpublic
 Uteslutningen lagras permanent i SQLite-kolumnen excluded_at. Kolumnen läggs till automatiskt i befintliga databaser. EasyRecord-synk hoppar över den uteslutna tävlingens stabila kod även om namn/datum ändras; Roster-import hoppar över tidigare utesluten tävlingslänk. Vid import används även exakt namn och datum (skiftlägesokänsligt enligt SQLite COLLATE NOCASE) för att undvika återkomst från en annan källa. Om leverantören byter identifierare och samtidigt ändrar namn/datum kan en tävling inte alltid kännas igen. En medvetet nyskapad manuell tävling är en ny post. Ingen återställningsknapp finns. Inga gamla anmälningar raderas.
 Spärrarna måste ligga kvar i databasen; ta backup före driftsättning. En raderad/tillfällig SQLite-databas gör att spärrarna går förlorade.
 Nio automatiska tester godkända: bland annat faktisk sortering via admin-API, borttagning med rätt behörighet, uteslutning efter omstart och förnyad simulerad EasyRecord- och Roster-import samt bevarad anmälningshistorik. Inte driftsatt/testad med riktiga EasyRecord-behörigheter eller i Render.
+
+## Version 21 – Intern anmälningsdeadline
+
+Kalenderkortet visar tre tidpunkter för internt hanterade tävlingar. **Sista anmälan via IKHP** visas först och tydligt markerad i en egen ruta med datum, klockslag och status. Ordinarie anmälningsstopp och arrangörens sista anmälningsdag visas under rutan.
+
+Den interna tidpunkten är exakt 24 timmar före ordinarie anmälningsstopp, beräknat i UTC och visat i Europe/Stockholm (även vid sommar-/vintertid). EasyRecord använder lastOrdinaryEntry med exakt klockslag; manuella och Roster-tävlingar som bara har datum använder 23:59:59 svensk tid enligt den tidigare datumtolkningen. Om ordinarie tidpunkt inte finns är intern anmälan inte tillgänglig. Tävlingar som redan är inställda på egen anmälan behåller det anmälningssättet och får ingen tillämplig intern deadline i kalendern.
+
+Servern kontrollerar gränsen vid varje intern anmälan (även direkt före databasinsättning) och nekar från och med den exakta tidpunkten. Ingen schemalagd bakgrundskörning krävs för detta. Webbläsaren använder serverns tid som referens och uppdaterar status även när kalendern eller anmälningsformuläret är öppet. Om användaren försöker anmäla sig efter stängning visas en särskild informationssida med länk till arrangörens anmälningssystem (EasyRecord urlEntry i första hand, tävlingshemsidan som reserv), samt information om eventuell efteranmälningsavgift till föreningens bankgiro från Administration → Inställningar. Om bankgiro eller tävlingslänk saknas visas instruktion att kontakta IKHP/administratören, inte en påhittad uppgift. Om även arrangörens angivna slutdatum har passerat uppmanas deltagaren att kontakta arrangören. Anmälningar på egen hand skapar ingen intern anmälan automatiskt.
+
+Tidigare anmälningar och inställningar ändras inte. Ingen automatisk extern inskickning. Testpaketet har 10 godkända automatiska tester, bland annat exakt gräns före/vid/efter cutoff via lokalt HTTP-API, manuella datum, sommartidsövergång, saknat ordinarie stopp samt länkval. Python och JavaScript har syntaxkontrollerats. Ingen verklig Render-driftsättning, webbläsar-E2E eller EasyRecord-anslutning med riktiga behörigheter har utförts.
+
+## Version 22 – Track & Field och WebAthletics (HTML-import, testversion)
+
+Versionen utgår från v21 och innehåller hela koden. Befintliga SQLite-tabeller, anmälningar,
+inställningar, uteslutningar, EasyRecord och Roster-importen bevaras. En ny tabell
+webcalendar_overrides och ett unikt index läggs till automatiskt. Ingen extern inskickning eller e-post i testversionen.
+
+### Aktivera på Render
+
+1. Ta backup av den befintliga SQLite-filen. Behåll samma IKHP_DB-sökväg och miljövariabler.
+   Gratis Render har temporärt filsystem och kan förlora databasen vid omstart/driftsättning.
+2. Ersätt projektfilerna med innehållet i ZIP-filen; använd samma Render Web Service.
+3. Kontrollera med respektive leverantör att automatiserad hämtning och återpublicering tillåts.
+   HTML-importerna är medvetet avstängda från början. Sätt **TRACK_HTML_SYNC=1** och/eller
+   **WEBATHLETICS_HTML_SYNC=1** i Render Environment efter godkänd kontroll.
+   Ingen inloggning behövs för de offentliga sidorna. HTTP GET endast, fast tillåtna värdar,
+   inga omdirigeringar eller anrop till registrerings-/deltagarlistor; robots.txt kontrolleras,
+   minst en sekund mellan anrop (längre om robots.txt anger det), timeout och svarsstorleksgräns.
+   Om robots.txt inte kan kontrolleras (utom HTTP 404) eller blockerar sidan avbryts läsningen.
+4. Logga in i Administration → Track & Field och WebAthletics. Kör respektive hämtning manuellt
+   första gången och kontrollera loggen. Daglig hämtning sker första gången servern är aktiv
+   ett nytt svenskt kalenderdygn, även om manuell hämtning körts. Render Free kan sova;
+   för garanterad daglig synk krävs en alltid aktiv tjänst. Varje källa har separat synklås.
+5. Granska tävlingens svenska plats, program, avgift, deadline och länk före publicering.
+   Vid saknade uppgifter öppna **Komplettera program och avgifter**.
+   Programmet kan ändras som JSON med samma klass-/grenstruktur som Roster.
+   För befintliga grenar finns en knapp för gemensamma avgifter; ändra individuella rader vid behov.
+   Lägg till klasser/grenar manuellt för WebAthletics enligt arrangörsinbjudan.
+   Okänd ordinarie avgift = null; okänd efteranmälningsavgift = null (inte 0).
+   Intern anmälan till gren med okänd ordinarie avgift blockeras. Om alla avgifter eller
+   ordinarie deadline saknas är intern anmälan otillgänglig. Alternativt välj egen anmälan.
+   Final deadline är okänd om den inte uttryckligen kompletteras; 24-timmarsregeln använder
+   ordinarie datum/klockslag. Datum utan klockslag antas 23:59:59 svensk tid – kontrollera!
+   Inga efteranmälningsavgifter gissas. Spara tidigare avgifter/anmälningar oförändrade.
+   Manuellt kompletterat program och avgifter bevaras vid ny synk om källans grenprogram
+   är oförändrat. Ändrat Track & Field-program kräver ny granskning och publicering.
+   Om källan har ordinarie deadline har den företräde vid nästa synkronisering.
+   Saknat ordinarie och slutdatum kan fyllas manuellt.
+
+### Vad som faktiskt kan läsas
+
+- Track & Field: kalenderlänk med comp-ID och datum → offentlig CompInfo-sida.
+  Parsern använder svensk/engelsk rubrik, landskod SWE, namn, datum, ort, arena,
+  arrangör, ordinarie deadline och program per klass/dag. M/K mappas till MS/KS.
+  P/F/M/K + ålder mappas till motsvarande kategori. Okända klasser och ovanliga
+  grenrader måste granskas. Samma gren samma klass/dag slås ihop (exempel: höjdpooler);
+  samma gren på olika dagar får dag i namnet. Detaljer om pooler, redskapsvikt och
+  olika varianter kräver manuell granskning. Max 150 detaljsidor per körning.
+  Källsida med verifierad struktur: https://trackandfield.se/CompInfo?comp=751
+  (Scandic Indoor Games).
+- WebAthletics: läser den offentliga kalenderns kommande tävlingar med datum, ort,
+  länk till inbjudan och offentlig anmälningssida om de finns, samt angiven deadline.
+  Kandidatfilter: lista över kända svenska tävlingsorter; kompletterbara via
+  WEBATHLETICS_SWEDISH_CITIES (kommaseparerade orter). Listan är inte heltäckande,
+  okända orter hoppas över och alla kandidater kräver manuell platsbekräftelse.
+  Källa: https://webathletics.se/. Fullständigt program per klass har **inte**
+  kunnat verifieras från en separat offentlig programsida. Den här versionen
+  importerar därför kalendern men inte WebAthletics grenar/klasser automatiskt.
+  Administratören kompletterar från inbjudan. Personuppgifter,
+  deltagarlistor och anmälningsformulär hämtas aldrig.
+- Båda: avgifter läses inte automatiskt i v22 då tillförlitligt standardformat
+  saknas. Komplettera från officiell inbjudan. Nya poster opublicerade; svensk
+  tävlingsplats måste godkännas. Dubbletter kontrolleras med stabilt käll-ID,
+  namn+datum (SQLite NOCASE), och där det går samma länk. WebAthletics utan
+  registreringslänk får ett preliminärt ID; när länken blir tillgänglig byts
+  ID på samma post om namn/datum matchar. Ändrade identifierare och samtidigt
+  ändrade namn/datum kan fortfarande ge dubbletter. Uteslutna poster återkommer
+  inte när identifierare eller namn/datum matchar. Om en post inte längre listas
+  avpubliceras den inte automatiskt i HTML-importen, eftersom listan kan vara
+  ofullständig; kontrollera inställda tävlingar i administrationen.
+
+### Teststatus
+
+Kör `python -m unittest -v test_easyrecord.py test_webcalendar.py`. Testerna kör
+simulerad HTML/API-data, tillfällig SQLite och lokal HTTP-server. HTML-fixturerna
+är konstruerade utifrån offentligt indexerade tävlingssidor, **inte** sparade
+råa svar från live-webbplatserna. Före skarp drift måste riktiga HTML-svar,
+eventuell JavaScript-rendering, servervillkor, robots.txt, URL-struktur,
+datum/klassformat, specialgrenar och avgifter jämföras mot faktiska tävlingar.
+Ingen live-synk eller Render-driftsättning har utförts i denna session.

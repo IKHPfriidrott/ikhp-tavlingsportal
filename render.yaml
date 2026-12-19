@@ -3,7 +3,7 @@ services:
     name: ikhp-tavlingsportal-test
     runtime: python
     plan: free
-    buildCommand: "python -m compileall -q server.py easyrecord.py"
+    buildCommand: "python -m compileall -q server.py easyrecord.py webcalendar.py"
     startCommand: "python server.py"
     healthCheckPath: /health
     envVars:
@@ -21,3 +21,7 @@ services:
         sync: false
       - key: EASYRECORD_DAILY_SYNC
         value: "1"
+      - key: TRACK_HTML_SYNC
+        value: "0"
+      - key: WEBATHLETICS_HTML_SYNC
+        value: "0"
