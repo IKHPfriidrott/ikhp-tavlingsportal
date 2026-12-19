@@ -125,3 +125,52 @@ Administratören kan kryssa i **Anmälaren anmäler själv** per tävling, även
 
 ## Version 16
 Ordet **anmälningssystem** på informationssidan för egen anmälan länkar till tävlingens angivna hemsida. Kalenderns introduktionstext är uppdaterad enligt önskemål.
+
+## Version 18 – EasyRecord (API v0.6.0)
+
+**Detta är fortsatt en testmiljö. Använd inte riktiga personuppgifter.**
+EasyRecord-integrationen använder endast autentisering (POST) och kalenderläsning (GET).
+Ingen anmälan, startlista, resultat eller personuppgift överförs till EasyRecord.
+
+### Uppdatera befintlig Render-tjänst
+
+1. Ta backup av befintlig SQLite-databas (IKHP_DB, normalt portal.sqlite3) innan du driftsätter. Använd SQLite:s backupfunktion och kontrollera att kopian går att läsa.
+2. Ersätt appfilerna med ZIP-innehållet i samma privata GitHub-repository och driftsätt samma tjänst i Render. Skapa inte en ny tjänst om du vill fortsätta använda befintlig databas. Behåll IKHP_ADMIN_PASSWORD, IKHP_CLUB_PASSWORD och eventuell IKHP_DB.
+3. I Render Dashboard → din Web Service → Environment, lägg till:
+   - EASYRECORD_USERNAME: användarnamn med API-behörighet.
+   - EASYRECORD_PASSWORD: motsvarande lösenord.
+   - EASYRECORD_DAILY_SYNC: 1 (standard) för daglig hämtning, 0 för endast manuell.
+   - Alternativt EASYRECORD_TOKEN om EasyRecord utfärdar en direkt Bearer-token. Den har företräde. Hantera utgång/rotation enligt leverantörens instruktioner.
+   Lägg aldrig lösenord/token i Git, README, klientkod eller loggar. Basadressen är fast https://easyrecord.se/api/; omdirigeringar följs inte.
+4. Kontrollera att tjänsten startar. Logga in i Administration och klicka på **Testa API-anslutning**. Ett lyckat test autentiserar och läser dagens kalender (noll tävlingar är ett giltigt svar).
+5. Välj datumintervall (högst 366 dagar) och klicka på **Hämta / uppdatera tävlingar**. Granska status och importerade tävlingar. Sök på namn, ort eller källa.
+6. Bekräfta att tävlingen verkligen genomförs i Sverige med hjälp av tävlingsort, arena och arrangörens hemsida. Kryssa i att tävlingsplatsen ligger i Sverige. Granska klasser, grenar, avgifter och välj intern eller egen anmälan. Publicera först därefter.
+
+Databasen migreras med nya kolumner och index, utan att radera gamla uppgifter. Publiceringsval, egen anmälan, interna anmälningar och historik behålls vid normal synkronisering. Vid ändrad ort/arena eller om en tävling inte längre finns i det synkade intervallet avpubliceras den för säkerhets skull och kräver ny kontroll. En tävling som inte längre finns raderas aldrig.
+**Render Free har ett tillfälligt filsystem.** Uppdateringen bevarar databasen om filen finns kvar; den kan inte rädda en databas som Render raderar vid omstart/driftsättning. Använd en beständig databasfil på permanent disk med lämplig plan och backup om uppgifterna ska finnas kvar. Detta paket byter inte databasplattform.
+
+### Hur hämtningen fungerar
+
+- /user/authenticate: användarnamn/lösenord, därefter JWT Bearer. OpenAPI-filen beskriver inte svarets struktur. Adaptern stöder JSON-sträng eller fälten token, accessToken, access_token eller jwt. Om detta inte stämmer måste mappningen ändras efter riktigt anslutningstest. Vid 401 rapporteras fel; ny synk autentiserar på nytt.
+- /calendar/listCompetitions med fromDate och toDate: alla publicerade tävlingar i intervallet.
+- /calendar/{competitionCode}/getCompetition: program, alla klasser och erbjudna grenar samt avgiftsrader. Anrop görs för svenska arrangörers tävlingar när programmeAvailable är true.
+- Nya kandidater sparas opublicerade. Organisatörens countryShort=SWE är ett första filter, **inte ett bevis på svensk tävlingsplats**. API:et saknar landkod för själva tävlingsplatsen. Därför krävs manuell bekräftelse; svenska tävlingar med utländsk arrangör behöver läggas in manuellt i denna version. Bekräftelsen skyddar inte mot en felaktig bedömning av administratören.
+- EasyRecords tävlingskod är stabil unik nyckel. Dubbletter mot manuella eller andra importerade tävlingar med exakt samma länk eller namn+startdatum hoppas över (ingen automatisk sammanslagning av olika koder).
+- Saknat program eller misslyckad programtolkning visas som varning. Intern anmälan är inte tillåten då. Välj egen anmälan om lämpligt. Mixklasser och stafetter visas i administrationen men kan inte anmälas individuellt i denna version. Befintliga IKHP-regler för klassval bevaras; för importerade åldersintervall används maxåldern om ändlig, annars minåldern, och KS/MS är fortsatt öppna inom sitt kön. Kontrollera tävlingens särskilda klassregler manuellt.
+- Avgift: sista avgiftsrad där validFrom är null eller har passerat används, enligt specifikationen. amountStandard gäller klubbanslutna. Efteranmälans tillägg räknas mot senaste tillämpliga ordinarie avgift. Saknade belopp är aldrig 0 kr. Fulltecknade grenar och stafetter blockeras. Belopp och tidsgränser beräknas serverbaserat vid anmälan; om priset ändrats efter formuläret öppnades måste användaren ladda om. Befintliga anmälningars belopp ändras inte vid synk. Programdata och kapacitet är en ögonblicksbild, inte en reservation i EasyRecord. En manuell synk kan behövas före anmälan. API:et anger ingen valuta eller tidszon; v18 antar SEK och Europe/Stockholm för svenska tävlingar. Verifiera med EasyRecord.
+- Daglig synk sker i bakgrundstråd första gången tjänsten är igång under ett nytt svenskt kalenderdygn, med 365 dagar framåt. Senaste dygnsförsök lagras i SQLite. Vid fel kan administratören köra manuellt. Ingen garanti att en sovande kostnadsfri Render-tjänst körs varje dygn; en ständigt aktiv tjänst eller separat scheduler krävs för garanterad körning. Manuell synk går i bakgrunden och har ett gemensamt synklås med den dagliga. Kalenderanrop görs med minst 150 ms mellan anrop; HTTP 429 får ett nytt försök efter 11 sekunder. Delvisa fel redovisas, gamla anmälningar påverkas inte.
+- Tävlingshemsidan hämtas från urlHomepage, annars urlEntry. Egen anmälan länkar till denna adress enligt tidigare önskemål.
+
+### Test och kvarstående verifiering
+
+Kör lokalt: python -m unittest -v test_easyrecord.py (inga nätverksanrop till EasyRecord).
+Tester använder en separat tillfällig SQLite-databas, simulerade kalender- och programsvar, mockat autentiseringssvar och lokala HTTP-anrop. De kontrollerar import/dubbletter, svensk platsgranskning, bevarade adminval, avgiftsövergångar, saknat program, migrering, administrationens åtkomstkontroll, serverberäknad avgift, Övrigt och blockering av egen anmälan respektive borttagen extern inskickning.
+
+Med riktiga behörigheter återstår att kontrollera:
+- autentiseringssvarets exakta format, JWT-livslängd, eventuell refresh, kontots kalenderbehörighet;
+- verkliga kalendersvar, avgiftsrader, klassnamn, tidszon, valuta, eventuella null-fält och ovanliga tävlingsprogram;
+- att alla relevanta svenska arrangörer täcks och en provtävling kan jämföras mot officiella uppgifter;
+- faktisk Render-driftsättning, webbläsarflöden, åtkomstkontroll och beständig databas;
+- leverantörens användningsvillkor för automatisk hämtning och återpublicering.
+
+Kända avgränsningar: Ingen automatisk extern inskickning eller e-post i testmiljön. Roster Athletics behåller JSON-importen från tidigare version; Fristart är inte anslutet. Historiska README-noteringar beskriver äldre versioner, inte nuvarande extern vidareanmälan.

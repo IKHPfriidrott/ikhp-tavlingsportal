@@ -7,6 +7,7 @@ from http.cookies import SimpleCookie
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import urlparse
+import easyrecord as er
 
 BASE=Path(__file__).resolve().parent
 DB=os.environ.get("IKHP_DB",str(BASE/"portal.sqlite3"))
@@ -48,6 +49,7 @@ def init():
         CREATE TABLE IF NOT EXISTS registrations(id INTEGER PRIMARY KEY AUTOINCREMENT,competition_id INTEGER NOT NULL,name TEXT NOT NULL,birth_year INTEGER NOT NULL,gender TEXT NOT NULL,email TEXT NOT NULL,class_name TEXT NOT NULL,events TEXT NOT NULL,regular_total INTEGER NOT NULL,late_surcharge INTEGER NOT NULL,total INTEGER NOT NULL,created_at TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',external_reference TEXT DEFAULT '',email_status TEXT DEFAULT 'pending',email_error TEXT DEFAULT '',FOREIGN KEY(competition_id) REFERENCES competitions(id));
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,registration_id INTEGER NOT NULL,action TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(registration_id) REFERENCES registrations(id));
         """)
+        er.migrate(c)
         competition_columns={row["name"] for row in c.execute("PRAGMA table_info(competitions)")}
         if "self_registration" not in competition_columns:
             c.execute("ALTER TABLE competitions ADD COLUMN self_registration INTEGER NOT NULL DEFAULT 0")
@@ -87,6 +89,17 @@ def now():return datetime.now(timezone.utc).isoformat()
 def event_info(comp,cl,chosen):
     byname={e['name']:e for e in cl['events']}
     if not chosen or len(set(chosen))!=len(chosen) or any(x not in byname for x in chosen):raise ValueError("Välj giltiga grenar")
+    if comp["source"]=="EasyRecord":
+        meta=json.loads(comp["easy_meta"]); at=er.local_now()
+        if not comp["location_verified"] or meta.get("issue"):raise ValueError("Tävlingen behöver granskas av administratören")
+        start=er.moment(meta.get("entryOpenFrom")); end=er.moment(meta.get("lastLateEntry") or meta.get("lastOrdinaryEntry"))
+        if not end or at>end or (start and at<start) or meta.get("entryStatus")=="closed" or (meta.get("entryStatus")=="notOpen" and not start):raise ValueError("Anmälan är inte öppen")
+        totals=[]
+        for x in chosen:
+            e=byname[x]; f=er.fee_at(e,at)
+            if e.get("full") or e.get("relay") or f is None:raise ValueError("Grenen är full, en stafett eller saknar giltig avgift")
+            totals.append(f)
+        return tuple(sum(f[i] for f in totals) for i in range(3))
     late=date.today()>date.fromisoformat(comp["regular_deadline"])
     if date.today()>date.fromisoformat(comp["final_deadline"]):raise ValueError("Sista anmälningsdag har passerat")
     regular=sum(int(byname[x]["fee"]) for x in chosen)
@@ -122,7 +135,15 @@ def send_mail(reg,comp):
             if SMTP_USER:smtp.login(SMTP_USER,SMTP_PASSWORD)
             smtp.send_message(msg)
 def competition_public(c):
-    d=dict(c);d["classes"]=json.loads(d["classes"]);return d
+    d=dict(c);d["classes"]=json.loads(d["classes"])
+    d["easy_meta"]=json.loads(d.get("easy_meta","{}"))
+    if d["source"]=="EasyRecord":
+        for cl in d["classes"]:
+            for e in cl["events"]:
+                f=er.fee_at(e,er.local_now())
+                e["available"]=bool(f is not None and not e["full"] and not e["relay"])
+                if f is not None:e["fee"],e["surcharge"],e["current_fee"]=f
+    return d
 def validate_competition_classes(classes):
     if not isinstance(classes,list) or not classes:raise ValueError("Minst en klass krävs")
     seen=set()
@@ -162,7 +183,8 @@ def valid_class(cl, gender, birth, year, classes=None):
     """
     name=str(cl.get("name","")).strip().upper()
     expected="F" if name=="KS" else "P" if name=="MS" else cl.get("gender")
-    if expected!=gender:return False
+    if expected!=gender or cl.get("gender")!=gender:return False
+    if year-birth<0:return False
     if name in ("KS","MS"):return True
     try:target=int(cl.get("age",0))
     except (ValueError,TypeError):return False
@@ -215,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
         if p=="/api/me":return self.json(200,{"admin":self.admin(),"smtp_ready":False,"external_ready":False,"test_mode":True})
         if p=="/api/competitions":
             with connect() as c:
-                rows=c.execute("SELECT * FROM competitions WHERE published=1 ORDER BY date").fetchall()
+                rows=c.execute("SELECT * FROM competitions WHERE published=1 AND (source!='EasyRecord' OR location_verified=1) ORDER BY date").fetchall()
             return self.json(200,[competition_public(x) for x in rows])
         if p.startswith("/api/public-entries/"):
             try:cid=int(p.rsplit("/",1)[1])
@@ -223,6 +245,10 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as c:
                 rows=c.execute("SELECT name,class_name,events,other_info FROM registrations WHERE competition_id=? ORDER BY created_at",(cid,)).fetchall()
             return self.json(200,[dict(name=r["name"],class_name=r["class_name"],events=json.loads(r["events"]),other_info=r["other_info"]) for r in rows])
+        if p=="/api/admin/easyrecord/status":
+            if not self.require_admin():return
+            with connect() as c:r=c.execute("SELECT value FROM settings WHERE key='easyrecord_last_success'").fetchone()
+            return self.json(200,dict(er.STATE,configured=er.configured(),last_success=r["value"] if r else None))
         if p=="/api/admin/competitions":
             if not self.require_admin():return
             with connect() as c:rows=c.execute("SELECT * FROM competitions ORDER BY date DESC").fetchall()
@@ -275,12 +301,13 @@ class Handler(BaseHTTPRequestHandler):
                     stored=c.execute("SELECT value FROM settings WHERE key='club_hash'").fetchone()["value"]
                     if not verify(password,stored):return self.json(403,{"error":"Felaktigt klubb-lösenord"})
                     comp=c.execute("SELECT * FROM competitions WHERE id=? AND published=1",(cid,)).fetchone()
-                    if not comp:raise ValueError("Tävlingen är inte publicerad")
+                    if not comp or (comp["source"]=="EasyRecord" and not comp["location_verified"]):raise ValueError("Tävlingen är inte publicerad")
                     if comp["self_registration"]:raise ValueError("Denna tävling anmäls direkt hos arrangören, inte via IKHP:s portal")
                     cl=next((x for x in json.loads(comp["classes"]) if x["name"]==klass),None)
                     if not cl:raise ValueError("Vald klass erbjuds inte i tävlingen")
                     if not valid_class(cl,gender,birth,int(comp["date"][:4]),json.loads(comp["classes"])):raise ValueError("Vald klass är inte tillåten för deltagarens kön eller tävlingsålder")
                     regular,surcharge,total=event_info(comp,cl,events)
+                    if comp["source"]=="EasyRecord" and data.get("quoted_total")!=total:raise ValueError("Avgiften har ändrats. Ladda om anmälningssidan och kontrollera beloppet.")
                     cur=c.execute("""INSERT INTO registrations(competition_id,name,birth_year,gender,email,class_name,events,regular_total,late_surcharge,total,created_at,other_info)
                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(cid,name,birth,gender,email,klass,json.dumps(events,ensure_ascii=False),regular,surcharge,total,now(),other_info))
                     rid=cur.lastrowid
@@ -290,6 +317,30 @@ class Handler(BaseHTTPRequestHandler):
                 error="E-postutskick är avstängt i testmiljön"
                 with connect() as c:c.execute("UPDATE registrations SET email_status=?,email_error=? WHERE id=?",(email_status,error,rid))
                 return self.json(201,{"id":rid,"email_status":email_status,"regular_total":regular,"late_surcharge":surcharge,"total":total})
+            if p=="/api/admin/easyrecord/test":
+                if not self.require_admin():return
+                client=er.Client(); today=er.local_now().date().isoformat()
+                try:items=client.calendar(today,today)
+                except er.APIError as exc:return self.json(502,{"error":str(exc)})
+                return self.json(200,{"message":"Autentisering och kalenderanrop lyckades","count":len(items)})
+            if p=="/api/admin/easyrecord/sync":
+                if not self.require_admin():return
+                start=date.fromisoformat(data["fromDate"]);end=date.fromisoformat(data["toDate"])
+                if end<start or (end-start).days>366:raise ValueError("Välj högst 366 dagars intervall")
+                if not er.configured():raise ValueError("Ange EasyRecord-behörighet på servern")
+                if er.SYNC_LOCK.locked():return self.json(409,{"error":"Synkronisering pågår"})
+                def run():
+                    try:er.sync(connect,start.isoformat(),end.isoformat())
+                    except er.APIError as exc:er.STATE["message"]=str(exc)
+                    except Exception:er.STATE["message"]="Synkronisering misslyckades"
+                threading.Thread(target=run,daemon=True).start()
+                return self.json(202,{"message":"Synkronisering startad"})
+            if p.startswith("/api/admin/easyrecord/location/"):
+                if not self.require_admin():return
+                cid=int(p.rsplit("/",1)[1])
+                with connect() as c:
+                    if not c.execute("UPDATE competitions SET location_verified=?,published=CASE WHEN ?=0 THEN 0 ELSE published END WHERE id=? AND source='EasyRecord'",(int(data.get("verified") is True),int(data.get("verified") is True),cid)).rowcount:raise ValueError("Tävlingen finns inte")
+                return self.json(200,{"ok":True})
             if p=="/api/admin/import-roster":
                 if not self.require_admin():return
                 items=data.get("competitions",[])
@@ -351,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_admin():return
                 cid=int(p.rsplit("/",1)[1])
                 with connect() as c:
+                    old=c.execute("SELECT source,location_verified FROM competitions WHERE id=?",(cid,)).fetchone()
+                    if old and old["source"]=="EasyRecord" and not old["location_verified"] and data["published"]:raise ValueError("Bekräfta först att tävlingsplatsen ligger i Sverige")
                     if c.execute("UPDATE competitions SET published=? WHERE id=?",(int(bool(data["published"])),cid)).rowcount==0:raise ValueError("Tävlingen finns inte")
                 return self.json(200,{"ok":True})
             if p.startswith("/api/admin/mark/"):
@@ -371,5 +424,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=="__main__":
     if not ADMIN or not CLUB:raise SystemExit("Ange IKHP_ADMIN_PASSWORD och IKHP_CLUB_PASSWORD som miljövariabler före start.")
     init()
+    threading.Thread(target=er.daily,args=(connect,),daemon=True).start()
     print(f"IKHP-portal körs på http://127.0.0.1:{PORT}")
     ThreadingHTTPServer(("0.0.0.0",PORT),Handler).serve_forever()

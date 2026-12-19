@@ -1,0 +1,90 @@
+import os, tempfile, unittest, json, sqlite3, threading
+from datetime import datetime
+from unittest.mock import patch
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+import server, easyrecord as er
+
+FEE=[{"name":"Ordinarie","validFrom":None,"lateEntryFee":False,"amountStandard":100},{"name":"Ordinarie 2","validFrom":"2027-05-01 09:00:00","lateEntryFee":False,"amountStandard":125},{"name":"Efteranmälan","validFrom":"2027-05-08 12:00:00","lateEntryFee":True,"amountStandard":200}]
+BASE={"code":"abc27","name":"API TEST","startDate":"2027-05-15","endDate":"2027-05-16","city":"Jönköping","venueName":"Testarena","organizer":"Exempel IF","countryShort":"SWE","entryOpenFrom":"2027-03-01 00:00:00","lastOrdinaryEntry":"2027-05-08 11:59:59","lastLateEntry":"2027-05-12 23:59:00","entryStatus":"open","urlEntry":"https://easyrecord.se/entry?c=abc27","programmeAvailable":True}
+EVENT={"className":"F15","classGender":"Women","classAgeMin":15,"classAgeMax":15,"eventName":"100 m","fees":FEE,"full":False,"relay":False}
+class MockAPI:
+    def __init__(self,items=None):self.items=items if items is not None else [dict(BASE),dict(BASE,code="foreign",countryShort="NOR")]
+    def calendar(self,start,end):return self.items
+    def programme(self,code):return dict(BASE,code=code,events=[EVENT])
+class Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.prev=server.DB
+        server.DB=self.tmp.name+"/test.sqlite3";server.ADMIN="admin-test";server.CLUB="club-test";server.init()
+    def tearDown(self):
+        server.DB=self.prev;self.tmp.cleanup()
+    def sync(self,items=None):
+        return er.sync(server.connect,"2027-01-01","2027-12-31",MockAPI(items))
+    def row(self):
+        with server.connect() as c:return c.execute("SELECT * FROM competitions WHERE source='EasyRecord'").fetchone()
+    def test_import_update_preserve(self):
+        self.assertEqual(self.sync()["added"],1);r=self.row()
+        self.assertFalse(r["published"]);self.assertFalse(r["location_verified"])
+        self.assertEqual(self.sync()["updated"],1)
+        with server.connect() as c:
+            c.execute("UPDATE competitions SET location_verified=1,published=1,self_registration=1 WHERE id=?",(r["id"],))
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM registrations").fetchone()[0],3)
+        self.sync();r2=self.row()
+        self.assertEqual(r["id"],r2["id"]);self.assertTrue(r2["published"]);self.assertTrue(r2["self_registration"])
+        self.sync([dict(BASE,city="Oslo")]);self.assertFalse(self.row()["location_verified"]);self.assertFalse(self.row()["published"])
+    def test_missing_programme(self):
+        self.sync([dict(BASE,programmeAvailable=False)])
+        self.assertTrue(json.loads(self.row()["easy_meta"])["issue"]);self.assertEqual(json.loads(self.row()["classes"]),[])
+    def test_fees(self):
+        event=er.classes_from([EVENT])[0]["events"][0]
+        self.assertEqual(er.fee_at(event,datetime(2027,4,30)),(100,0,100))
+        self.assertEqual(er.fee_at(event,datetime(2027,5,1,9)),(125,0,125))
+        self.assertEqual(er.fee_at(event,datetime(2027,5,8,12)),(125,75,200))
+        self.assertIsNone(er.fee_at({"fees":[{"amountStandard":None}]},datetime(2027,4,30)))
+    def test_auth_response(self):
+        with patch.dict(os.environ,{"EASYRECORD_USERNAME":"fake","EASYRECORD_PASSWORD":"fake"}):
+            client=er.Client()
+            with patch.object(client,"request",return_value={"token":"test.jwt.value"}) as req:
+                client.authenticate();self.assertEqual(client.token,"test.jwt.value")
+                req.assert_called_once_with("user/authenticate",{"username":"fake","password":"fake"},False)
+            with patch.object(client,"request",return_value={"unexpected":"secret"}):
+                with self.assertRaises(er.APIError):client.authenticate()
+    def test_http_and_registration(self):
+        self.sync();cid=self.row()["id"]
+        http=server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
+        t=threading.Thread(target=http.serve_forever,daemon=True);t.start()
+        base="http://127.0.0.1:"+str(http.server_port)
+        cookie=""
+        def call(path,body=None):
+            req=Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json","Cookie":cookie})
+            try:
+                with urlopen(req,timeout=5) as r:return r.status,json.load(r),r.headers
+            except HTTPError as r:return r.code,json.load(r),r.headers
+        try:
+            self.assertEqual(call("/api/admin/easyrecord/status")[0],403)
+            self.assertEqual(call("/api/admin/easyrecord/location/"+str(cid),{"verified":True})[0],403)
+            status,_,headers=call("/api/login",{"password":"admin-test"});self.assertEqual(status,200)
+            cookie=headers["Set-Cookie"].split(";")[0]
+            self.assertEqual(call("/api/admin/competition/"+str(cid),{"published":True})[0],400)
+            self.assertEqual(call("/api/admin/easyrecord/location/"+str(cid),{"verified":True})[0],200)
+            self.assertEqual(call("/api/admin/competition/"+str(cid),{"published":True})[0],200)
+            self.assertTrue(any(x["id"]==cid for x in call("/api/competitions")[1]))
+            data={"competition_id":cid,"name":"Test","birth_year":2012,"gender":"F","email":"test@example.invalid","class_name":"F15","events":["100 m"],"other_info":"Samåkning","club_password":"club-test","publication_ack":True,"quoted_total":200}
+            with patch.object(er,"local_now",return_value=datetime(2027,5,8,12)):
+                self.assertEqual(call("/api/register",dict(data,quoted_total=125))[0],400)
+                status,resp,_=call("/api/register",data);self.assertEqual(status,201);self.assertEqual(resp["late_surcharge"],75)
+            self.assertEqual(call("/api/public-entries/"+str(cid))[1][0]["other_info"],"Samåkning")
+            call("/api/admin/self-registration/"+str(cid),{"self_registration":True})
+            self.assertEqual(call("/api/register",data)[0],400)
+            self.assertEqual(call("/api/admin/send/1",{})[0],404)
+        finally:http.shutdown();http.server_close();t.join()
+    def test_migration(self):
+        with server.connect() as c:
+            c.execute("UPDATE registrations SET other_info='bevarad' WHERE id=1")
+            # Simulate v17 columns missing, retain original data.
+            c.execute("DROP INDEX easyrecord_code")
+            for column in ("external_code","location_verified","easy_meta"):c.execute("ALTER TABLE competitions DROP COLUMN "+column)
+        server.init()
+        with server.connect() as c:self.assertEqual(c.execute("SELECT other_info FROM registrations WHERE id=1").fetchone()[0],"bevarad")
+if __name__=="__main__":unittest.main()

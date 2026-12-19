@@ -3,7 +3,7 @@ services:
     name: ikhp-tavlingsportal-test
     runtime: python
     plan: free
-    buildCommand: "python -m compileall -q server.py"
+    buildCommand: "python -m compileall -q server.py easyrecord.py"
     startCommand: "python server.py"
     healthCheckPath: /health
     envVars:
@@ -15,3 +15,9 @@ services:
         sync: false
       - key: IKHP_CLUB_PASSWORD
         sync: false
+      - key: EASYRECORD_USERNAME
+        sync: false
+      - key: EASYRECORD_PASSWORD
+        sync: false
+      - key: EASYRECORD_DAILY_SYNC
+        value: "1"
