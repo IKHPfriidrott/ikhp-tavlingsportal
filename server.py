@@ -276,12 +276,13 @@ class Handler(BaseHTTPRequestHandler):
             with connect() as c:return self.json(200,public_settings(c))
         if p=="/api/competitions":
             with connect() as c:
-                rows=c.execute("SELECT * FROM competitions WHERE published=1 AND (source!='EasyRecord' OR location_verified=1) ORDER BY date").fetchall()
+                rows=c.execute("SELECT * FROM competitions WHERE published=1 AND excluded_at IS NULL AND (source!='EasyRecord' OR location_verified=1) ORDER BY date").fetchall()
             return self.json(200,[competition_public(x) for x in rows])
         if p.startswith("/api/public-entries/"):
             try:cid=int(p.rsplit("/",1)[1])
             except ValueError:return self.json(400,{"error":"Ogiltigt id"})
             with connect() as c:
+                if not c.execute("SELECT 1 FROM competitions WHERE id=? AND excluded_at IS NULL",(cid,)).fetchone():return self.json(404,{"error":"Tävlingen finns inte i listan"})
                 rows=c.execute("SELECT name,class_name,events,other_info FROM registrations WHERE competition_id=? ORDER BY created_at",(cid,)).fetchall()
             return self.json(200,[dict(name=r["name"],class_name=r["class_name"],events=json.loads(r["events"]),other_info=r["other_info"]) for r in rows])
         if p=="/api/admin/easyrecord/status":
@@ -290,7 +291,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200,dict(er.STATE,configured=er.configured(),last_success=r["value"] if r else None))
         if p=="/api/admin/competitions":
             if not self.require_admin():return
-            with connect() as c:rows=c.execute("SELECT * FROM competitions ORDER BY date DESC").fetchall()
+            today=er.local_now().date().isoformat()
+            with connect() as c:
+                rows=c.execute("""SELECT * FROM competitions WHERE excluded_at IS NULL
+                    ORDER BY CASE WHEN date>=? THEN 0 ELSE 1 END,
+                    CASE WHEN date>=? THEN date END ASC,
+                    CASE WHEN date<? THEN date END DESC, name COLLATE NOCASE, id""",(today,today,today)).fetchall()
             return self.json(200,[competition_public(x) for x in rows])
         if p=="/api/admin/registrations":
             if not self.require_admin():return
@@ -341,9 +347,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not data.get("publication_ack"):raise ValueError("Bekräfta att namn, klass, grenar och Övrigt visas offentligt")
                 if not name or len(name)>120 or "@" not in email or len(email)>254 or not 1900<=birth<=date.today().year or gender not in ("F","P"):raise ValueError("Kontrollera deltagaruppgifterna")
                 with connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
                     stored=c.execute("SELECT value FROM settings WHERE key='club_hash'").fetchone()["value"]
                     if not verify(password,stored):return self.json(403,{"error":"Felaktigt klubb-lösenord"})
-                    comp=c.execute("SELECT * FROM competitions WHERE id=? AND published=1",(cid,)).fetchone()
+                    comp=c.execute("SELECT * FROM competitions WHERE id=? AND published=1 AND excluded_at IS NULL",(cid,)).fetchone()
                     if not comp or (comp["source"]=="EasyRecord" and not comp["location_verified"]):raise ValueError("Tävlingen är inte publicerad")
                     if comp["self_registration"]:raise ValueError("Denna tävling anmäls direkt hos arrangören, inte via IKHP:s portal")
                     cl=next((x for x in json.loads(comp["classes"]) if x["name"]==klass),None)
@@ -382,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_admin():return
                 cid=int(p.rsplit("/",1)[1])
                 with connect() as c:
-                    if not c.execute("UPDATE competitions SET location_verified=?,published=CASE WHEN ?=0 THEN 0 ELSE published END WHERE id=? AND source='EasyRecord'",(int(data.get("verified") is True),int(data.get("verified") is True),cid)).rowcount:raise ValueError("Tävlingen finns inte")
+                    if not c.execute("UPDATE competitions SET location_verified=?,published=CASE WHEN ?=0 THEN 0 ELSE published END WHERE id=? AND source='EasyRecord' AND excluded_at IS NULL",(int(data.get("verified") is True),int(data.get("verified") is True),cid)).rowcount:raise ValueError("Tävlingen finns inte")
                 return self.json(200,{"ok":True})
             if p=="/api/admin/import-roster":
                 if not self.require_admin():return
@@ -390,6 +397,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(items,list) or len(items)>200:raise ValueError("Ange en lista med högst 200 tävlingar")
                 added=0;skipped=0
                 with connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
                     for item in items:
                         if not isinstance(item,dict):raise ValueError("Ogiltig tävlingspost")
                         country=str(item.get("country","")).strip().lower()
@@ -403,6 +411,8 @@ class Handler(BaseHTTPRequestHandler):
                         parsed=urlparse(url)
                         if parsed.scheme!="https" or parsed.hostname not in ("rosterathletics.com","meets.rosterathletics.com","www.rosterathletics.com"):
                             raise ValueError("Tävlingen måste ha en giltig Roster Athletics-länk")
+                        if er.excluded_match(c,"Roster Athletics",None,name,day,url):
+                            skipped+=1;continue
                         classes=item.get("classes",[])
                         validate_competition_classes(classes)
                         if c.execute("SELECT 1 FROM competitions WHERE url=?",(url,)).fetchone():
@@ -429,25 +439,34 @@ class Handler(BaseHTTPRequestHandler):
                 classes=data["classes"]
                 validate_competition_classes(classes)
                 with connect() as c:
-                    old=c.execute("SELECT source FROM competitions WHERE id=?",(cid,)).fetchone()
+                    old=c.execute("SELECT source FROM competitions WHERE id=? AND excluded_at IS NULL",(cid,)).fetchone()
                     if not old:raise ValueError("Tävlingen finns inte")
                     if old["source"] not in ("Manuell","Demodata"):return self.json(403,{"error":"Endast manuellt registrerade tävlingar kan ändras"})
-                    c.execute("UPDATE competitions SET name=?,date=?,regular_deadline=?,final_deadline=?,url=?,published=?,classes=?,self_registration=? WHERE id=?",(name,day,regular,final,str(data.get("url", "")),int(bool(data.get("published",False))),json.dumps(classes,ensure_ascii=False),int(bool(data.get("self_registration",False))),cid))
+                    c.execute("UPDATE competitions SET name=?,date=?,regular_deadline=?,final_deadline=?,url=?,published=?,classes=?,self_registration=? WHERE id=? AND excluded_at IS NULL",(name,day,regular,final,str(data.get("url", "")),int(bool(data.get("published",False))),json.dumps(classes,ensure_ascii=False),int(bool(data.get("self_registration",False))),cid))
                 return self.json(200,{"ok":True})
             if p.startswith("/api/admin/self-registration/"):
                 if not self.require_admin():return
                 cid=int(p.rsplit("/",1)[1])
                 with connect() as c:
-                    if c.execute("UPDATE competitions SET self_registration=? WHERE id=?",(int(bool(data.get("self_registration",False))),cid)).rowcount==0:
+                    if c.execute("UPDATE competitions SET self_registration=? WHERE id=? AND excluded_at IS NULL",(int(bool(data.get("self_registration",False))),cid)).rowcount==0:
                         raise ValueError("Tävlingen finns inte")
                 return self.json(200,{"ok":True})
             if p.startswith("/api/admin/competition/"):
                 if not self.require_admin():return
                 cid=int(p.rsplit("/",1)[1])
                 with connect() as c:
-                    old=c.execute("SELECT source,location_verified FROM competitions WHERE id=?",(cid,)).fetchone()
+                    old=c.execute("SELECT source,location_verified FROM competitions WHERE id=? AND excluded_at IS NULL",(cid,)).fetchone()
                     if old and old["source"]=="EasyRecord" and not old["location_verified"] and data["published"]:raise ValueError("Bekräfta först att tävlingsplatsen ligger i Sverige")
-                    if c.execute("UPDATE competitions SET published=? WHERE id=?",(int(bool(data["published"])),cid)).rowcount==0:raise ValueError("Tävlingen finns inte")
+                    if c.execute("UPDATE competitions SET published=? WHERE id=? AND excluded_at IS NULL",(int(bool(data["published"])),cid)).rowcount==0:raise ValueError("Tävlingen finns inte")
+                return self.json(200,{"ok":True})
+            if p.startswith("/api/admin/exclude-competition/"):
+                if not self.require_admin():return
+                cid=int(p.rsplit("/",1)[1])
+                with connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    row=c.execute("SELECT id FROM competitions WHERE id=?",(cid,)).fetchone()
+                    if not row:return self.json(404,{"error":"Tävlingen finns inte"})
+                    c.execute("UPDATE competitions SET excluded_at=COALESCE(excluded_at,?),published=0 WHERE id=?",(now(),cid))
                 return self.json(200,{"ok":True})
             if p.startswith("/api/admin/mark/"):
                 if not self.require_admin():return

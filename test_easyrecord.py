@@ -123,12 +123,59 @@ class Test(unittest.TestCase):
             self.assertEqual(call("/api/register",data)[0],403)
             self.assertEqual(call("/api/register",dict(data,club_password="new-club-test"))[0],201)
         finally:http.shutdown();http.server_close();t.join()
+    def test_exclusion_sorting_and_resync(self):
+        self.sync();cid=self.row()["id"]
+        with server.connect() as c:
+            c.execute("UPDATE competitions SET date='2027-06-13' WHERE id=?",(cid,))
+            c.execute("UPDATE competitions SET date='2027-07-01' WHERE id=1")
+            c.execute("UPDATE competitions SET date='2026-01-01' WHERE id=2")
+        http=server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
+        t=threading.Thread(target=http.serve_forever,daemon=True);t.start()
+        base="http://127.0.0.1:"+str(http.server_port)
+        cookie=""
+        def call(path,body=None):
+            req=Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json","Cookie":cookie})
+            try:
+                with urlopen(req,timeout=5) as r:return r.status,json.load(r),r.headers
+            except HTTPError as r:return r.code,json.load(r),r.headers
+        try:
+            self.assertEqual(call("/api/admin/exclude-competition/"+str(cid),{})[0],403)
+            status,_,headers=call("/api/login",{"password":"admin-test"});self.assertEqual(status,200)
+            cookie=headers["Set-Cookie"].split(";")[0]
+            with patch.object(er,"local_now",return_value=datetime(2027,1,1)):
+                self.assertEqual([x["id"] for x in call("/api/admin/competitions")[1]],[cid,1,2])
+            self.assertEqual(call("/api/admin/easyrecord/location/"+str(cid),{"verified":True})[0],200)
+            self.assertEqual(call("/api/admin/competition/"+str(cid),{"published":True})[0],200)
+            self.assertTrue(any(x["id"]==cid for x in call("/api/competitions")[1]))
+            self.assertEqual(call("/api/admin/exclude-competition/"+str(cid),{})[0],200)
+            self.assertEqual(call("/api/admin/exclude-competition/"+str(cid),{})[0],200)
+            self.assertFalse(any(x["id"]==cid for x in call("/api/competitions")[1]))
+            self.assertFalse(any(x["id"]==cid for x in call("/api/admin/competitions")[1]))
+            self.assertEqual(call("/api/admin/competition/"+str(cid),{"published":True})[0],400)
+            self.assertEqual(call("/api/public-entries/"+str(cid))[0],404)
+            self.assertEqual(call("/api/admin/exclude-competition/1",{})[0],200)
+            self.assertTrue(any(x["competition_id"]==1 for x in call("/api/admin/registrations")[1]))
+            server.init()
+            changed=dict(BASE,name="Ändrat namn",startDate="2027-08-01",endDate="2027-08-02")
+            mock=MockAPI([changed])
+            with patch.object(mock,"programme",side_effect=AssertionError("Borttagen tävling ska inte hämta program")):
+                result=er.sync(server.connect,"2027-01-01","2027-12-31",mock)
+                self.assertEqual(result["skipped"],1)
+                self.assertEqual(result["added"],0)
+            self.assertFalse(any(x["id"]==cid for x in call("/api/admin/competitions")[1]))
+            item={"name":"Test Roster","date":"2027-04-04","regular_deadline":"2027-03-20","final_deadline":"2027-03-30","country":"SE","url":"https://meets.rosterathletics.com/test1","classes":[{"name":"F13","gender":"F","age":13,"events":[{"name":"60 m","fee":100,"late_fee":150}]}]}
+            self.assertEqual(call("/api/admin/import-roster",{"competitions":[item]})[1]["added"],1)
+            roster_id=next(x["id"] for x in call("/api/admin/competitions")[1] if x["name"]=="Test Roster")
+            self.assertEqual(call("/api/admin/exclude-competition/"+str(roster_id),{})[0],200)
+            self.assertEqual(call("/api/admin/import-roster",{"competitions":[dict(item,name="Roster nytt namn")]})[1]["skipped"],1)
+            self.assertFalse(any(x["id"]==roster_id for x in call("/api/admin/competitions")[1]))
+        finally:http.shutdown();http.server_close();t.join()
     def test_migration(self):
         with server.connect() as c:
             c.execute("UPDATE registrations SET other_info='bevarad' WHERE id=1")
             # Simulate v17 columns missing, retain original data.
             c.execute("DROP INDEX easyrecord_code")
-            for column in ("external_code","location_verified","easy_meta"):c.execute("ALTER TABLE competitions DROP COLUMN "+column)
+            for column in ("external_code","location_verified","easy_meta","excluded_at"):c.execute("ALTER TABLE competitions DROP COLUMN "+column)
         server.init()
         with server.connect() as c:self.assertEqual(c.execute("SELECT other_info FROM registrations WHERE id=1").fetchone()[0],"bevarad")
 if __name__=="__main__":unittest.main()

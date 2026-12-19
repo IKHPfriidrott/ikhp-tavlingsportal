@@ -107,9 +107,15 @@ def classes_from(events):
     return result
 def migrate(c):
     cols={r["name"] for r in c.execute("PRAGMA table_info(competitions)")}
-    for name,kind in [("external_code","TEXT"),("location_verified","INTEGER NOT NULL DEFAULT 0"),("easy_meta","TEXT NOT NULL DEFAULT '{}'")]:
+    for name,kind in [("external_code","TEXT"),("location_verified","INTEGER NOT NULL DEFAULT 0"),("easy_meta","TEXT NOT NULL DEFAULT '{}'"),("excluded_at","TEXT")]:
         if name not in cols:c.execute("ALTER TABLE competitions ADD COLUMN "+name+" "+kind)
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS easyrecord_code ON competitions(external_code) WHERE source='EasyRecord'")
+def excluded_match(c, source, code, name, day, url=""):
+    """Keep excluded competition identities in the original row, preserving history."""
+    return c.execute("""SELECT 1 FROM competitions WHERE excluded_at IS NOT NULL AND (
+      (source='EasyRecord' AND ?='EasyRecord' AND external_code=?)
+      OR (source='Roster Athletics' AND ?='Roster Athletics' AND url!='' AND url=?)
+      OR (name=? COLLATE NOCASE AND date=?)) LIMIT 1""",(source,code,source,url,name,day)).fetchone() is not None
 def sync(connect, start, end, client=None):
     if not SYNC_LOCK.acquire(False):raise APIError("Synkronisering pågår redan")
     STATE.update(running=True,message="Hämtar tävlingar")
@@ -132,6 +138,9 @@ def sync(connect, start, end, client=None):
                 day=date.fromisoformat(item["startDate"]).isoformat()
                 last=date.fromisoformat(item["endDate"]).isoformat()
                 if last<day:raise ValueError()
+                with connect() as c:
+                    if excluded_match(c,"EasyRecord",code,name,day):
+                        counts["skipped"]+=1;continue
                 detail=None
                 issue=""
                 if item.get("programmeAvailable"):
@@ -153,6 +162,9 @@ def sync(connect, start, end, client=None):
                 final=(meta["lastLateEntry"] or meta["lastOrdinaryEntry"] or "")[:10]
                 url=link(item.get("urlHomepage")) or link(item.get("urlEntry"))
                 with connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    if excluded_match(c,"EasyRecord",code,name,day):
+                        counts["skipped"]+=1;continue
                     old=c.execute("SELECT * FROM competitions WHERE source='EasyRecord' AND external_code=?",(code,)).fetchone()
                     if not old and c.execute("SELECT 1 FROM competitions WHERE source!='EasyRecord' AND ((url!='' AND url IN (?,?)) OR (name=? COLLATE NOCASE AND date=?))",(url,link(item.get("urlEntry")),name,day)).fetchone():
                         counts["skipped"]+=1;continue
