@@ -432,3 +432,44 @@ och tomma resultat verifierades separat i en interaktiv webbläsare den
 verifierad. Version 25 är en riktad ändring baserad på de observerade
 sökfälten och den rapporterade feltypen, inte ett intyg att liveimporten
 nu garanterat fungerar.
+
+## Version 26 – Roster: tävlingar försvann trots lyckad synk
+
+Den 20 december 2026 verifierades den exakta tremånaderssökningen
+20 december 2026–20 mars 2027 på den publika Roster-sidan. Den visade
+Vikt 1, Vikt 2, MAIK Indoor och Vikt 3. Vid återgång till listan visades
+först "No competitions match your search criteria", men resultatet
+fylldes på strax därpå. En kontroll av Vikt 1 visade dessutom en publik
+About-sida med tävlings-ID och arrangör, men ingen Events-flik.
+
+Båda observerade beteendena kunde göra att v25 inte importerade tävlingar.
+Version 26:
+- Om den initiala listan är tom väntar importen ytterligare upp till 15
+  sekunder på tävlingskort innan noll träffar accepteras. Samtidiga
+  dataanrops- eller JavaScript-fel gör ett tomt resultat osäkert och
+  rapporteras som fel, inte lyckad synk.
+- Tävlings-ID, länk, startdatum, ort och tillgängliga grunduppgifter
+  läses från About-sidan även när Events-fliken saknas. Ingen avgift,
+  gren eller sista anmälningsdag hittas på. Ny tävling sparas som
+  opublicerat förslag med meddelande om manuell komplettering.
+  Om Events finns hämtas grenprogrammet som tidigare.
+- Befintliga Roster-poster med tidigare inlästa eller kompletterade
+  uppgifter skrivs inte över av ett tomt grenprogram.
+- Status redovisar lästa kort, svenska kandidater, detalj-ID, saknade
+  program och orsaker till överhoppade poster (dubblett, tidigare
+  borttagen, befintlig post utan nytt program, utanför period).
+- Tremånadersgräns, svensk platsgranskning och dubblettkontroll kvarstår.
+  Ingen extern anmälan skickas. Inga nya Render-inställningar krävs.
+
+Testkommando:
+`python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py test_v24.py test_v25.py test_v26.py`
+
+39 ordinarie tester godkända. Regressionstester simulerar fördröjt
+sökresultat, genuint tom lista, misslyckat dataanrop, detaljsida utan
+Events, tillgängligt grenprogram samt sparning i tillfällig SQLite-databas.
+Den extra Chromium-fixturklassen är fortfarande överhoppad när
+Chromium-binär saknas. Den faktiska Render-importen är ännu inte
+verifierad; den publika sidans beteende verifierades separat i webbläsare.
+Efter installation: välj Hämta Roster Athletics. Nya poster visas i
+administrationen, inte den offentliga kalendern förrän de granskats
+och publicerats. Om problemet kvarstår, kopiera hela statusmeddelandet.

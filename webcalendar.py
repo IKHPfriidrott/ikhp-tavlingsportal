@@ -12,7 +12,7 @@ SOURCES={"track":"Track & Field","webathletics":"WebAthletics","roster":"Roster 
 BASES={"track":"https://trackandfield.se/","webathletics":"https://webathletics.se/","roster":"https://meets.rosterathletics.com/"}
 LOCKS={s:threading.Lock() for s in SOURCES}
 STATE={s:{"running":False,"message":""} for s in SOURCES}
-AGENT="IKHP-Tavlingsportal/25"
+AGENT="IKHP-Tavlingsportal/26"
 MONTHS={x:i for i,x in enumerate("jan feb mar apr maj jun jul aug sep okt nov dec".split(),1)}
 MONTHS.update({"may":5,"oct":10})
 MONTH_PATTERN=r"jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|s)?|apr(?:il)?|maj|may|jun(?:e|i)?|jul(?:y|i)?|aug(?:ust|usti)?|sep(?:tember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
@@ -238,17 +238,20 @@ def migrate(c):
 def signature(classes):
     return json.dumps([(cl["name"],[(ev["name"],ev.get("day")) for ev in cl["events"]]) for cl in classes],ensure_ascii=False)
 
-def save_item(c,source,item):
+def save_item(c,source,item,skip_reasons=None):
     name,day,code,url,meta,classes=(item[k] for k in ("name","date","code","url","meta","classes"))
     old=c.execute("SELECT * FROM competitions WHERE source=? AND external_code=?",(source,code)).fetchone()
     # Transition from pre-opening provisional identifier to official registration ID.
     if not old and source=="WebAthletics":
         old=c.execute("SELECT * FROM competitions WHERE source=? AND external_code LIKE 'calendar-%' AND name=? COLLATE NOCASE AND date=?",(source,name,day)).fetchone()
-    if old and old["excluded_at"]:return "skipped"
+    def skip(reason):
+        if skip_reasons is not None:skip_reasons[reason]=skip_reasons.get(reason,0)+1
+        return "skipped"
+    if old and old["excluded_at"]:return skip("tidigare borttagen")
     # Temporary missing Roster programme: do not overwrite existing details or administrator corrections.
-    if old and source==SOURCES["roster"] and meta.get("program_incomplete"):return "skipped"
-    if er.excluded_match(c,source,code,name,day,url):return "skipped"
-    if not old and c.execute("SELECT 1 FROM competitions WHERE (name=? COLLATE NOCASE AND date=?) OR (url=? AND url NOT IN ('','https://webathletics.se/'))",(name,day,url)).fetchone():return "skipped"
+    if old and source==SOURCES["roster"] and meta.get("program_incomplete"):return skip("befintlig, program saknas")
+    if er.excluded_match(c,source,code,name,day,url):return skip("tidigare borttagen")
+    if not old and c.execute("SELECT 1 FROM competitions WHERE (name=? COLLATE NOCASE AND date=?) OR (url=? AND url NOT IN ('','https://webathletics.se/'))",(name,day,url)).fetchone():return skip("dubblett")
     sig=signature(classes);meta["program_signature"]=sig
     verified=0
     if old:
@@ -310,12 +313,16 @@ def sync(connect,key,client=None,today=None):
             items,extra,errors=roster_items(client,today)
             counts["errors"]+=errors
             notes.extend(extra)
+        skip_reasons={}
         for item in items:
             # Final guard before touching the database, independent of adapter parsing.
             if not today<=date.fromisoformat(item["date"])<=er.import_end(today):
-                counts["skipped"]+=1;continue
+                counts["skipped"]+=1
+                skip_reasons["utanför perioden"]=skip_reasons.get("utanför perioden",0)+1
+                continue
             with connect() as c:
-                c.execute("BEGIN IMMEDIATE");counts[save_item(c,SOURCES[key],item)]+=1
+                c.execute("BEGIN IMMEDIATE");counts[save_item(c,SOURCES[key],item,skip_reasons)]+=1
+        if key=="roster" and skip_reasons:notes.append("Överhoppade: "+", ".join(f"{n} {reason}" for reason,n in skip_reasons.items()))
         if not counts["errors"] or (items and key!="roster"):
             with connect() as c:c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(key+"_html_last_success",er.local_now().isoformat()))
         prefix="Synk ofullständig: " if key=="roster" and counts["errors"] else "Synk klar: "
