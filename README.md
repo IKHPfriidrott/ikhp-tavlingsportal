@@ -378,3 +378,57 @@ mot leverantörerna. Testerna är inte bevis på att en tjänst tillåter eller
 - Testa lokalt: `python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py test_v24.py`. Testerna använder simulerade API-svar, HTML, lokala HTTP-anrop och tillfälliga databaser. Verifiering mot riktiga leverantörer och den publicerade Render-instansen återstår.
 
 Version 24:s tremånadersgräns ersätter äldre beskrivningar av importintervallet i denna README.
+
+## Version 25 – Roster Athletics: direkt datumfiltrering och feldiagnostik
+
+Version 24:s Roster-import öppnade landets hela historiska söklista och
+förutsatte att minst ett kort syntes inom 20 sekunder. Detta kunde ge samma
+fel vid långsam laddning, noll sökresultat eller blockerade anrop.
+
+- Sverige och det aktuella tremånadersintervallet anges nu redan i den
+  publika kalenderns URL-filter. Fältnamnen `fromDate`, `toDate` och
+  `countryCode` har verifierats genom den publika söksidans egna datumkontroller.
+  Både landet och de två datumen kontrolleras i den renderade sidan.
+- Importen väntar upp till 60 sekunder per laddningssteg på att
+  Chromium och sidans JavaScript ska visa resultat. Rosters uttryckliga
+  meddelande "No competitions match your search criteria" räknas som
+  noll träffar, inte som timeout.
+- Om en sökning innehåller flera sidor delas perioden upp i mindre
+  intervall i stället för att bara läsa den senaste resultatsidan.
+  Högst 24 delsökningar och 60 tävlingar per synk; om gränsen nås markeras
+  resultatet som ofullständigt. Tävlingar identifieras och dubblettkontrolleras
+  som tidigare. En tillfälligt saknad grenlista skriver inte över tidigare
+  uppgifter om en redan sparad Roster-tävling.
+- Diagnostiken skiljer på navigation, filter, sökresultat och detaljsida.
+  Vid fel redovisas tillgänglig HTTP-status, nätverksfel, JavaScript-fel och
+  blockerade metoder/resurstyper. Ingen autentisering, inga anmälningsanrop,
+  inga POST-anrop mot Roster. Robots.txt och leverantörens åtkomstbegränsningar
+  respekteras. Vid HTTP 403/429 avbryts hämtningen utan kringgående.
+
+### Uppdatera Render
+
+Ersätt v24 med v25, behåll befintlig databas och tidigare miljövariabler.
+Ingen ändring av Build Command behövs om den redan överensstämmer med
+render.yaml. ROSTER_HTML_SYNC=1, WEB_JS_RENDER=1 och
+PLAYWRIGHT_BROWSERS_PATH=0 krävs när importen är tillåten.
+
+Efter deployment, tryck på Hämta Roster Athletics i administrationen.
+Laddningen kan ta längre tid än tidigare. Om hämtningen misslyckas,
+kopiera hela nya statusmeddelandet samt relevanta Roster-rader från
+Render Logs. Loggarna behövs för att fastställa den faktiska orsaken
+i Render. Om leverantören inte tillåter automatisk hämtning, använd
+den manuella JSON-importen eller be leverantören om en officiell export/API.
+
+### Test
+
+`python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py test_v24.py test_v25.py`
+
+34 ordinarie tester godkända, inklusive simulerade listor, datumfilter,
+uppdelning, bevarande av uppgifter, bekräftat tomma resultat och diagnostik.
+En extra testklass med tre lokala Chromium-fixturer hoppades över eftersom
+körmiljön saknade fungerande Chromium-binär. Rosters publika sida, datumfilter
+och tomma resultat verifierades separat i en interaktiv webbläsare den
+20 december 2026. Den serverbaserade Playwright-importen på Render är inte
+verifierad. Version 25 är en riktad ändring baserad på de observerade
+sökfälten och den rapporterade feltypen, inte ett intyg att liveimporten
+nu garanterat fungerar.

@@ -1,15 +1,49 @@
 """Optional Chromium rendering of public calendars (no login or entries)."""
-import os,re
+import os,re,base64,json,time
 from contextlib import contextmanager
 from datetime import datetime,date,timedelta
-from urllib.parse import urlsplit,parse_qs
+from urllib.parse import urlsplit,parse_qs,urlencode
 from easyrecord import import_end
 from webcalendar import AGENT,ImportErrorDetail,BASES,stamp, safe_failure
 
-ROSTER_FILTER="https://meets.rosterathletics.com/public/competitions?filter=eyJjb3VudHJ5Q29kZSI6IlNXRSJ9"
+ROSTER_LIST="https://meets.rosterathletics.com/public/competitions"
+ROSTER_CARD="rs-public-meeting-browser-item"
+ROSTER_EMPTY="No competitions match your search criteria"
+ROSTER_TIMEOUT=60000
+
+def roster_list_url(start,end):
+    # Filter fields verified by using the public site's own date controls.
+    data={"fromDate":start.isoformat(),"toDate":end.isoformat(),"countryCode":"SWE"}
+    token=base64.b64encode(json.dumps(data,separators=(",",":")).encode()).decode()
+    return ROSTER_LIST+"?"+urlencode({"filter":token})
+
+class BrowserDiagnostics:
+    """Bounded, safe diagnostics: no URLs, query strings, credentials or body data."""
+    def __init__(self):self.messages=[];self.denial=None
+    def add(self,msg):
+        if msg not in self.messages and len(self.messages)<10:self.messages.append(msg)
+    def blocked(self,req,reason):
+        if req.resource_type in ("document","script","xhr","fetch"):
+            self.add(f"blockerad {req.method} {req.resource_type} ({reason})")
+    def response(self,resp):
+        req=resp.request
+        if req.resource_type in ("document","script","xhr","fetch") and resp.status>=400:
+            self.add(f"HTTP {resp.status} ({req.resource_type})")
+            if resp.status in (403,429):self.denial=resp.status
+    def failed(self,req):
+        if req.resource_type in ("document","script","xhr","fetch"):
+            failure=req.failure or ""
+            # Only error codes, never URLs or response contents.
+            m=re.search(r"net::ERR_[A-Z_]+",failure)
+            if m and m[0]!="net::ERR_BLOCKED_BY_CLIENT":self.add(m[0]+" ("+req.resource_type+")")
+    def suffix(self):
+        return (" Diagnos: "+"; ".join(self.messages)) if self.messages else ""
+    def check(self):
+        if self.denial:raise ImportErrorDetail(f"Roster: HTTP {self.denial}. Leverantörens åtkomstbegränsning respekteras."+self.suffix())
+
 
 @contextmanager
-def browser_page(client,domain):
+def browser_page(client,domain,diagnostics=None):
     # No cookies or login retained; all requests limited to public provider origins.
     if os.getenv("WEB_JS_RENDER","1")!="1":
         raise ImportErrorDetail("JavaScript-rendering är avstängd (WEB_JS_RENDER)")
@@ -24,16 +58,22 @@ def browser_page(client,domain):
             def route(r):
                 u=urlsplit(r.request.url)
                 allowed=u.scheme=="https" and (u.hostname==domain or (u.hostname or "").endswith("."+domain)) and not u.username and not u.password
-                if not allowed or r.request.method not in ("GET","HEAD") or r.request.resource_type in ("image","font","media"):
+                if not allowed or r.request.method not in ("GET","HEAD","OPTIONS") or r.request.resource_type in ("image","font","media"):
+                    if diagnostics:diagnostics.blocked(r.request,"extern värd" if not allowed else "metod eller resurstyp")
                     return r.abort()
                 # Public navigations only. JavaScript may load its public read-only data.
                 if r.request.is_navigation_request():
                     if not client.robot.can_fetch(AGENT,r.request.url) or re.search(r"/(?:entrylist|registration|regeditrequest|participants|results|schedule|search)(?:/|$)",u.path,re.I):
+                        if diagnostics:diagnostics.blocked(r.request,"robots.txt eller ej publik tävlingssida")
                         return r.abort()
                     if domain=="rosterathletics.com" and not (u.path=="/" or u.path.startswith("/public/competitions")):return r.abort()
                 r.continue_()
             ctx.route("**/*",route)
             page=ctx.new_page();page.set_default_timeout(12000)
+            if diagnostics:
+                page.on("response",diagnostics.response)
+                page.on("requestfailed",diagnostics.failed)
+                page.on("pageerror",lambda _:diagnostics.add("JavaScript-fel på sidan"))
             yield page
         finally:browser.close()
 
@@ -105,59 +145,114 @@ def roster_cards(cards,today):
     for c in cards:
         dates=us_dates(c["date"])
         if not dates or not today<=dates[0]<=import_end(today):continue
-        if not re.search(r"(?:,\s*|^)Sweden$",c["country"],re.I) or c.get("cancelled"):continue
+        if not re.search(r"(?:,\s*|^)(?:Sweden|Sverige)$",c["country"],re.I) or c.get("cancelled"):continue
         if not c["name"]:continue
         selected.append(dict(c,start=dates[0],end=dates[-1]))
     return selected
 
+def roster_read_list(p,client,start,end,diag):
+    url=roster_list_url(start,end)
+    if not client.robot.can_fetch(AGENT,url):raise ImportErrorDetail("Roster: robots.txt tillåter inte den filtrerade kalendern")
+    stage="navigation"
+    try:
+        resp=p.goto(url,wait_until="domcontentloaded",timeout=ROSTER_TIMEOUT)
+        if resp and resp.status>=400:
+            raise ImportErrorDetail("Roster: kalendersidan gav HTTP "+str(resp.status))
+        stage="sökfilter"
+        # Wait for the Angular application to actually initialize, not just its HTML shell.
+        p.get_by_placeholder("Country",exact=True).wait_for(timeout=ROSTER_TIMEOUT)
+        # Consent is optional; do not time out if the notice is absent.
+        consent=p.get_by_role("button",name=re.compile(r"^(Accept|Accept all)$",re.I))
+        if consent.count() and consent.first.is_visible():consent.first.click(timeout=5000)
+        p.wait_for_function(r"""expected=>{
+          const val=(ph)=>document.querySelector('input[placeholder="'+ph+'"]')?.value;
+          const norm=(s)=>{const a=(s||'').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+              return a ? a[3]+'-'+a[1].padStart(2,'0')+'-'+a[2].padStart(2,'0') : s;};
+          return val('Country')==='Sweden' && norm(val('From date'))===expected[0] && norm(val('To date'))===expected[1];
+        }""",arg=[start.isoformat(),end.isoformat()],timeout=ROSTER_TIMEOUT)
+        stage="sökresultat"
+        p.locator(ROSTER_CARD).first.or_(p.get_by_text(ROSTER_EMPTY,exact=True)).wait_for(timeout=ROSTER_TIMEOUT)
+        diag.check()
+        cards=p.locator(ROSTER_CARD).evaluate_all(r"""els=>els.map(e=>({name:e.querySelector('.meeting-name')?.textContent.trim()||'',date:e.querySelector('.date-time')?.textContent.trim()||'',country:e.querySelector('.country')?.textContent.trim()||'',cancelled:!!e.querySelector('.cancelled')||/\bCANCELED\b/i.test(e.innerText)}))""")
+        if not cards:
+            if p.get_by_text(ROSTER_EMPTY,exact=True).is_visible():return [],False
+            raise ImportErrorDetail("Roster: resultatlistan saknar både tävlingskort och bekräftat tomt resultat")
+        if not any(c["name"] and c["date"] and c["country"] for c in cards):
+            raise ImportErrorDetail("Roster: tävlingskortens struktur har ändrats")
+        body=p.locator("body").inner_text()
+        m=re.search(r"(\d+)\s+to\s+(\d+)\s+of\s+(\d+)",body)
+        paginated=bool(m and int(m[3])>len(cards)) or len(cards)>=15
+        return cards,paginated
+    except ImportErrorDetail:raise
+    except Exception as exc:
+        diag.check()
+        raise ImportErrorDetail("Roster: "+stage+" kunde inte laddas ("+type(exc).__name__+")."+diag.suffix()+" Kontrollera Render-logg, nätverk och tillåtelse.") from None
+
+def roster_collect(read_list,today,limit=24):
+    """Split overfull date ranges instead of relying on the site's default recent page."""
+    pending=[(today,import_end(today))];found={};scans=0;incomplete=False
+    while pending:
+        if scans>=limit:incomplete=True;break
+        start,end=pending.pop(0)
+        cards,paged=read_list(start,end);scans+=1
+        if paged and start<end:
+            mid=start+(end-start)//2
+            pending[0:0]=[(start,mid),(mid+timedelta(days=1),end)]
+            # Keep visible candidates as a safety net if the scan limit is reached.
+        elif paged:incomplete=True
+        for c in roster_cards(cards,today):
+            if not start<=c["start"]<=end:continue
+            key=(c["name"],c["date"],c["country"])
+            found[key]=(c,start,end)
+    return sorted(found.values(),key=lambda x:(x[0]["start"],x[0]["name"])),scans,incomplete
+
 def roster_items(client,today):
-    items=[];notes=[];errors=0
-    # Only the last (most recent/upcoming) page of Swedish results is used;
-    # if it is full of future events, explicitly warn that more may exist.
-    with browser_page(client,"rosterathletics.com") as p:
-        def open_list():
-            p.goto(ROSTER_FILTER,wait_until="domcontentloaded",timeout=25000)
-            consent=p.get_by_role("button",name="Accept",exact=True)
+    items=[];notes=[];errors=0;diag=BrowserDiagnostics()
+    with browser_page(client,"rosterathletics.com",diag) as p:
+        delay=max(1.0,client.robot.crawl_delay(AGENT) or client.robot.crawl_delay("*") or 0)
+        if delay>60:raise ImportErrorDetail("Roster: robots.txt kräver längre intervall än importen stödjer")
+        last=0
+        def open_list(start,end):
+            nonlocal last
+            diag.check()
+            time.sleep(max(0,delay-(time.monotonic()-last)));last=time.monotonic()
+            return roster_read_list(p,client,start,end,diag)
+        selected,scans,incomplete=roster_collect(open_list,today)
+        notes.append(f"{len(selected)} svenska tävlingskort i perioden; {scans} sökningar")
+        if incomplete or len(selected)>60:
+            notes.append("Ofullständig period: fler tävlingar kan finnas; komplettera manuellt")
+            errors+=1
+        for c,start,end in selected[:60]:
             try:
-                consent.wait_for(timeout=2500)
-                consent.click()
-            except Exception:pass
-            p.locator("rs-public-meeting-browser-item").first.wait_for(timeout=20000)
-            if p.get_by_placeholder("Country",exact=True).input_value()!="Sweden":
-                raise ImportErrorDetail("Roster: Sverige-filtret kunde inte verifieras")
-        try:
-            open_list()
-            cards=p.locator("rs-public-meeting-browser-item").evaluate_all("""els=>els.map(e=>({name:e.querySelector('.meeting-name')?.textContent.trim()||'',date:e.querySelector('.date-time')?.textContent.trim()||'',country:e.querySelector('.country')?.textContent.trim()||'',cancelled:!!e.querySelector('.cancelled')}))""")
-            selected=roster_cards(cards,today)
-            notes.append(str(len(selected))+" svenska kommande kort på senaste resultatsidan")
-            if len(selected)==len(cards) and len(cards)>=15:notes.append("Fler sidor kan innehålla framtida tävlingar; kontrollera sökningen manuellt")
-            for idx,c in enumerate(selected[:30]):
+                open_list(start,end)
+                card=p.locator(ROSTER_CARD).filter(has=p.get_by_text(c["name"],exact=True)).filter(has_text=c["date"]).filter(has_text=c["country"])
+                if card.count()!=1:raise ImportErrorDetail("Tävlingens namn och datum är inte entydiga")
+                time.sleep(delay)
+                card.locator(".meeting-name").click()
+                p.get_by_role("button",name="Events",exact=True).wait_for(timeout=30000)
+                diag.check()
+                url=p.url;u=urlsplit(url)
+                code=(parse_qs(u.query).get("id") or [""])[0]
+                if u.hostname!="meets.rosterathletics.com" or not re.fullmatch(r"\d+",code):raise ImportErrorDetail("Roster: tävlings-ID saknas")
+                lines=[x.strip() for x in p.locator("body").inner_text().splitlines() if x.strip()]
+                def after(label):
+                    return lines[lines.index(label)+1] if label in lines and lines.index(label)+1<len(lines) else ""
+                ordinary=roster_deadline(after("REGISTRATION DEADLINE"));organizer=after("ORGANIZER")
+                p.get_by_role("button",name="Events",exact=True).click()
+                classes=[]
                 try:
-                    if idx:open_list()
-                    card=p.locator("rs-public-meeting-browser-item").filter(has=p.get_by_text(c["name"],exact=True))
-                    if card.count()!=1:raise ImportErrorDetail("Tävlingens namn är inte entydigt")
-                    card.locator(".meeting-name").click()
-                    p.get_by_role("button",name="Events",exact=True).wait_for(timeout=15000)
-                    url=p.url;u=urlsplit(url)
-                    code=(parse_qs(u.query).get("id") or [""])[0]
-                    if u.hostname!="meets.rosterathletics.com" or not re.fullmatch(r"\d+",code):raise ImportErrorDetail("Roster: tävlings-ID saknas")
-                    lines=[x.strip() for x in p.locator("body").inner_text().splitlines() if x.strip()]
-                    def after(label):
-                        return lines[lines.index(label)+1] if label in lines and lines.index(label)+1<len(lines) else ""
-                    ordinary=roster_deadline(after("REGISTRATION DEADLINE"))
-                    organizer=after("ORGANIZER")
-                    p.get_by_role("button",name="Events",exact=True).click()
-                    classes=[]
-                    try:
-                        p.locator("table").first.wait_for(timeout=8000)
-                        rows=p.locator("table").first.locator("tr").evaluate_all("els=>els.map(r=>Array.from(r.querySelectorAll('th,td')).map(c=>c.innerText.trim()))")
-                        classes=roster_classes(rows)
-                    except Exception:notes.append("Grenprogram saknas för ID "+code)
-                    city=c["country"].rsplit(",",1)[0].strip()
-                    items.append(dict(code=code,name=c["name"],date=c["start"].isoformat(),classes=classes,url=url,meta={"city":city,"organizer":organizer,"countryShort":"SWE","endDate":c["end"].isoformat(),"lastOrdinaryEntry":ordinary,"lastLateEntry":None,"urlEntry":url,"issue":"Granska program och avgifter; Roster kan visa 0 kr när klubb faktureras separat."}))
-                except Exception as exc:
+                    p.locator("table").first.wait_for(timeout=15000)
+                    rows=p.locator("table").first.locator("tr").evaluate_all("els=>els.map(r=>Array.from(r.querySelectorAll('th,td')).map(c=>c.innerText.trim()))")
+                    classes=roster_classes(rows)
+                except Exception:diag.check()
+                if not classes:
                     errors+=1
-                    if len(notes)<6:notes.append("Tävlingskort kunde inte läsas: "+(str(exc) if isinstance(exc,ImportErrorDetail) else type(exc).__name__))
-        except ImportErrorDetail:raise
-        except Exception:raise ImportErrorDetail("Roster Athletics: den svenska söklistan laddades inte i Chromium. Kontrollera nätverk, tillåtelse och Render-logg.") from None
+                    if len(notes)<6:notes.append("Grenprogram saknas eller kunde inte läsas för ID "+code)
+                city=c["country"].rsplit(",",1)[0].strip()
+                items.append(dict(code=code,name=c["name"],date=c["start"].isoformat(),classes=classes,url=url,meta={"city":city,"organizer":organizer,"countryShort":"SWE","endDate":c["end"].isoformat(),"lastOrdinaryEntry":ordinary,"lastLateEntry":None,"urlEntry":url,"issue":("Granska program och avgifter; Roster kan visa 0 kr när klubb faktureras separat." if classes else "Grenprogram saknas eller kunde inte läsas; komplettera manuellt"),"program_incomplete":not bool(classes)}))
+            except Exception as exc:
+                diag.check()
+                errors+=1
+                if len(notes)<6:notes.append("Tävlingskort kunde inte läsas: "+(str(exc) if isinstance(exc,ImportErrorDetail) else type(exc).__name__))
+        if errors and diag.messages:notes.append(diag.suffix().strip())
     return items,notes,errors

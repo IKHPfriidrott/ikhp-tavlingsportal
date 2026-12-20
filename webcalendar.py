@@ -12,7 +12,7 @@ SOURCES={"track":"Track & Field","webathletics":"WebAthletics","roster":"Roster 
 BASES={"track":"https://trackandfield.se/","webathletics":"https://webathletics.se/","roster":"https://meets.rosterathletics.com/"}
 LOCKS={s:threading.Lock() for s in SOURCES}
 STATE={s:{"running":False,"message":""} for s in SOURCES}
-AGENT="IKHP-Tavlingsportal/24"
+AGENT="IKHP-Tavlingsportal/25"
 MONTHS={x:i for i,x in enumerate("jan feb mar apr maj jun jul aug sep okt nov dec".split(),1)}
 MONTHS.update({"may":5,"oct":10})
 MONTH_PATTERN=r"jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|s)?|apr(?:il)?|maj|may|jun(?:e|i)?|jul(?:y|i)?|aug(?:ust|usti)?|sep(?:tember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
@@ -53,7 +53,7 @@ class PublicClient:
             raw=r.read(3_000_001)
             if len(raw)>3_000_000:raise ValueError("För stort webbsvar")
             return raw.decode(r.headers.get_content_charset() or "utf-8",errors="replace")
-    def get(self,url):
+    def ensure_allowed(self,url):
         if self.robot is None:
             self.robot=RobotFileParser()
             try:self.robot.parse(self.raw(urljoin(self.base,"robots.txt")).splitlines())
@@ -61,6 +61,8 @@ class PublicClient:
                 if getattr(exc,"code",None)==404:self.robot.parse([])
                 else:raise ImportErrorDetail("robots.txt: "+safe_failure(exc)+"; hämtning avbruten") from None
         if not self.robot.can_fetch(AGENT,url):raise ImportErrorDetail("robots.txt tillåter inte hämtning av kalendern")
+    def get(self,url):
+        self.ensure_allowed(url)
         try:return self.raw(url)
         except (URLError,TimeoutError) as exc:raise ImportErrorDetail("Kalendersida: "+safe_failure(exc)) from None
 
@@ -243,6 +245,8 @@ def save_item(c,source,item):
     if not old and source=="WebAthletics":
         old=c.execute("SELECT * FROM competitions WHERE source=? AND external_code LIKE 'calendar-%' AND name=? COLLATE NOCASE AND date=?",(source,name,day)).fetchone()
     if old and old["excluded_at"]:return "skipped"
+    # Temporary missing Roster programme: do not overwrite existing details or administrator corrections.
+    if old and source==SOURCES["roster"] and meta.get("program_incomplete"):return "skipped"
     if er.excluded_match(c,source,code,name,day,url):return "skipped"
     if not old and c.execute("SELECT 1 FROM competitions WHERE (name=? COLLATE NOCASE AND date=?) OR (url=? AND url NOT IN ('','https://webathletics.se/'))",(name,day,url)).fetchone():return "skipped"
     sig=signature(classes);meta["program_signature"]=sig
@@ -275,7 +279,9 @@ def sync(connect,key,client=None,today=None):
     try:
         client=client or PublicClient(key);today=today or er.local_now().date()
         notes=[]
-        html=client.get(BASES[key])
+        # For Roster the application shell is not useful. Check robots for the
+        # exact filtered URL and navigate to it directly in Chromium instead.
+        if key!="roster":html=client.get(BASES[key])
         if key=="track":
             if not re.search(r"Kommande tävlingar|Upcoming competiti?ons",html,re.I):raise ImportErrorDetail("Track & Fields kalenderrubrik saknas")
             items=[]
@@ -299,7 +305,8 @@ def sync(connect,key,client=None,today=None):
             items=wa_list(html,today)
             notes.append(str(len(items))+" svenska kalenderkandidater")
         else:
-            from webcalendar_browser import roster_items
+            from webcalendar_browser import roster_items,roster_list_url
+            client.ensure_allowed(roster_list_url(today,er.import_end(today)))
             items,extra,errors=roster_items(client,today)
             counts["errors"]+=errors
             notes.extend(extra)
@@ -309,9 +316,11 @@ def sync(connect,key,client=None,today=None):
                 counts["skipped"]+=1;continue
             with connect() as c:
                 c.execute("BEGIN IMMEDIATE");counts[save_item(c,SOURCES[key],item)]+=1
-        if not counts["errors"] or items:
+        if not counts["errors"] or (items and key!="roster"):
             with connect() as c:c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)",(key+"_html_last_success",er.local_now().isoformat()))
-        STATE[key]["message"]="Synk klar: {added} nya, {updated} uppdaterade, {skipped} överhoppade, {errors} fel. ".format(**counts)+"; ".join(notes)
+        prefix="Synk ofullständig: " if key=="roster" and counts["errors"] else "Synk klar: "
+        STATE[key]["message"]=prefix+"{added} nya, {updated} uppdaterade, {skipped} överhoppade, {errors} fel. ".format(**counts)+"; ".join(notes)
+        if key=="roster":print("Webbimport",key,STATE[key]["message"],flush=True)
         return counts
     except Exception as exc:
         STATE[key]["message"]="Hämtningen avbröts: "+safe_failure(exc)
