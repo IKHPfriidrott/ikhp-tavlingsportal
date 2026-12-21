@@ -473,3 +473,40 @@ verifierad; den publika sidans beteende verifierades separat i webbläsare.
 Efter installation: välj Hämta Roster Athletics. Nya poster visas i
 administrationen, inte den offentliga kalendern förrän de granskats
 och publicerats. Om problemet kvarstår, kopiera hela statusmeddelandet.
+
+## Version 27 – särskild Roster-diagnostik
+
+Efter v26 rapporterades "blockerad POST xhr (metod eller resurstyp)"
+och "blockerad GET script (extern värd)" följt av nätverksfel.
+Detta kommer från portalens egen avsiktliga spärr. Det är inte bevis
+för att Roster nekar åtkomst. Den exakta POST-destinationen saknades
+i v26-loggen. En publikt åtkomlig söksida kan använda POST för en
+läsoperation, men metoden ensam säger inte om operationen ändrar data.
+
+Version 27 är en diagnostikversion: inga POST-anrop öppnas ännu.
+Vid blockerad POST visas nu den publika destinationens värd och
+statiska sökväg (identifierare maskeras). För extern skriptresurs
+visas bara värdnamnet. Query, fragment, credentials, headers, cookies
+och request body redovisas inte. POST-destinationerna prioriteras
+i status, även om andra diagnostikmeddelanden fyllt listan.
+Robots.txt och tidigare skydd är oförändrade.
+
+Installera som vanligt, klicka Hämta Roster Athletics, skicka hela
+det nya statusmeddelandet eller bara raden "Blockerade POST-destinationer".
+Först när läsoperationen är verifierad kan den tillåtas specifikt
+utan att möjliggöra externa anmälningar eller andra skrivoperationer.
+
+Alternativ utan ny deployment: öppna den publika Roster-kalendern
+i Chrome/Edge som utloggad, tryck F12, välj Network (Nätverk) och
+Fetch/XHR, ladda om kalendern och kontrollera POST-anropet som
+laddar tävlingar. Skicka endast Request URL fram till eventuellt ?
+och Request Method; skicka inte cookies, headers, autentiseringsuppgifter
+eller HAR-filer. Om endpointen är generisk kan operationens dokumenterade
+namn behövas också. Roster-support kan bekräfta att den är skrivskyddad.
+
+Inga nya miljövariabler, databasändringar eller externa anmälningsanrop.
+Test: python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py test_v24.py test_v25.py test_v26.py test_v27.py
+43 ordinarie tester godkända; extra lokala Chromium-fixturer hoppades
+över eftersom Chromium-binären saknas. Ingen liveimport på Render
+är verifierad. Diagnostikversionen är avsedd att identifiera
+det blockerade anropet, inte att påstå att importen är löst.

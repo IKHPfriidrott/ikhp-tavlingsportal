@@ -18,14 +18,41 @@ def roster_list_url(start,end):
     token=base64.b64encode(json.dumps(data,separators=(",",":")).encode()).decode()
     return ROSTER_LIST+"?"+urlencode({"filter":token})
 
+def diagnostic_target(url):
+    """Report only the public provider host/static route, never query or credentials."""
+    try:
+        u=urlsplit(url)
+        host=u.hostname or ""
+        if u.scheme!="https" or not re.fullmatch(r"[a-z0-9.-]{1,253}",host) or u.username or u.password:
+            return "(adress utelämnad)"
+        if host=="rosterathletics.com" or host.endswith(".rosterathletics.com"):
+            # Only conventional static endpoint tokens; redact identifiers, encoded
+            # segments, and unusually long strings. Never report a URL query/fragment.
+            segments=[]
+            for segment in u.path.split("/")[:13]:
+                if not segment:segments.append("")
+                elif (re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,39}",segment)
+                      and not re.search(r"\d{4,}|[a-fA-F0-9]{16,}",segment)):
+                    segments.append(segment)
+                else:segments.append("[maskerat]")
+            path="/".join(segments) or "/"
+            return "https://"+host+path
+        # Third-party script: domain is enough to identify an external dependency.
+        return host+" (extern värd, sökväg utelämnad)"
+    except (ValueError,TypeError):return "(adress utelämnad)"
+
+
 class BrowserDiagnostics:
-    """Bounded, safe diagnostics: no URLs, query strings, credentials or body data."""
-    def __init__(self):self.messages=[];self.denial=None
+    """Bounded diagnostics: static public route only; no queries, headers or body data."""
+    def __init__(self):self.messages=[];self.denial=None;self.blocked_posts=[]
     def add(self,msg):
         if msg not in self.messages and len(self.messages)<10:self.messages.append(msg)
     def blocked(self,req,reason):
         if req.resource_type in ("document","script","xhr","fetch"):
-            self.add(f"blockerad {req.method} {req.resource_type} ({reason})")
+            self.add(f"blockerad {req.method} {req.resource_type} ({reason}) — {diagnostic_target(req.url)}")
+            if req.method=="POST" and req.resource_type in ("xhr","fetch"):
+                target=diagnostic_target(req.url)
+                if target not in self.blocked_posts and len(self.blocked_posts)<10:self.blocked_posts.append(target)
     def response(self,resp):
         req=resp.request
         if req.resource_type in ("document","script","xhr","fetch") and resp.status>=400:
@@ -38,7 +65,8 @@ class BrowserDiagnostics:
             m=re.search(r"net::ERR_[A-Z_]+",failure)
             if m and m[0]!="net::ERR_BLOCKED_BY_CLIENT":self.add(m[0]+" ("+req.resource_type+")")
     def suffix(self):
-        return (" Diagnos: "+"; ".join(self.messages)) if self.messages else ""
+        posts=(" Blockerade POST-destinationer: "+"; ".join(self.blocked_posts)+".") if self.blocked_posts else ""
+        return posts+((" Diagnos: "+"; ".join(self.messages)) if self.messages else "")
     def check(self):
         if self.denial:raise ImportErrorDetail(f"Roster: HTTP {self.denial}. Leverantörens åtkomstbegränsning respekteras."+self.suffix())
 
@@ -185,7 +213,7 @@ def roster_read_list(p,client,start,end,diag):
         cards=p.locator(ROSTER_CARD).evaluate_all(r"""els=>els.map(e=>({name:e.querySelector('.meeting-name')?.textContent.trim()||'',date:e.querySelector('.date-time')?.textContent.trim()||'',country:e.querySelector('.country')?.textContent.trim()||'',cancelled:!!e.querySelector('.cancelled')||/\bCANCELED\b/i.test(e.innerText)}))""")
         if not cards:
             if p.get_by_text(ROSTER_EMPTY,exact=True).is_visible():
-                if any(re.search(r"(?:xhr|fetch|JavaScript-fel)",m,re.I) for m in diag.messages):
+                if diag.blocked_posts or any(re.search(r"(?:xhr|fetch|JavaScript-fel)",m,re.I) for m in diag.messages):
                     raise ImportErrorDetail("Roster: tomt resultat samtidigt som dataanrop eller JavaScript gav fel; kan inte verifiera noll träffar."+diag.suffix())
                 return [],False
             raise ImportErrorDetail("Roster: resultatlistan saknar både tävlingskort och bekräftat tomt resultat")

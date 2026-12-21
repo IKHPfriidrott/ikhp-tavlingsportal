@@ -12,7 +12,7 @@ SOURCES={"track":"Track & Field","webathletics":"WebAthletics","roster":"Roster 
 BASES={"track":"https://trackandfield.se/","webathletics":"https://webathletics.se/","roster":"https://meets.rosterathletics.com/"}
 LOCKS={s:threading.Lock() for s in SOURCES}
 STATE={s:{"running":False,"message":""} for s in SOURCES}
-AGENT="IKHP-Tavlingsportal/26"
+AGENT="IKHP-Tavlingsportal/27"
 MONTHS={x:i for i,x in enumerate("jan feb mar apr maj jun jul aug sep okt nov dec".split(),1)}
 MONTHS.update({"may":5,"oct":10})
 MONTH_PATTERN=r"jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|s)?|apr(?:il)?|maj|may|jun(?:e|i)?|jul(?:y|i)?|aug(?:ust|usti)?|sep(?:tember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
