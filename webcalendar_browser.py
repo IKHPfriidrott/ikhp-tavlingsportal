@@ -7,6 +7,63 @@ from easyrecord import import_end
 from webcalendar import AGENT,ImportErrorDetail,BASES,stamp, safe_failure
 
 ROSTER_LIST="https://meets.rosterathletics.com/public/competitions"
+# Actual public calendar request identified in the v27 Render diagnostic.
+ROSTER_SEARCH_URL="https://api.meets.rosterathletics.com/api/public/meeting/search/v2"
+ROSTER_SESSION_URL="https://api.meets.rosterathletics.com/api/auth/session-restore"
+
+def roster_search_request(req,domain):
+    """Only the public page's anonymous search POST, never login or registrations."""
+    if domain!="rosterathletics.com" or req.method!="POST" or req.resource_type not in ("xhr","fetch") or req.url!=ROSTER_SEARCH_URL:
+        return False
+    try:
+        # The request must originate from the public competitions list, not
+        # an admin, registration, login, iframe on a foreign host, or tool.
+        origin=urlsplit(req.frame.url)
+        if origin.scheme!="https" or origin.netloc!="meets.rosterathletics.com" or origin.path.rstrip("/")!="/public/competitions":
+            return False
+        headers=req.all_headers()
+        if headers.get("authorization") or headers.get("proxy-authorization"):
+            return False
+        if headers.get("origin") not in (None,"https://meets.rosterathletics.com"):
+            return False
+        # Do not log or alter the page's actual search criteria. Bound its size.
+        payload=req.post_data_buffer
+        return payload is not None and 0<len(payload)<=32768
+    except Exception:
+        return False
+
+def forward_roster_search(route,diagnostics):
+    """Forward exactly the observed request, return the original response.
+    No following redirects (including 307/308 which could repeat a POST).
+    """
+    if diagnostics:diagnostics.search_attempted=True
+    response=None
+    try:
+        response=route.fetch(max_redirects=0,max_retries=0,timeout=30000)
+        status=response.status
+        if diagnostics:diagnostics.search_status=status
+        if 300<=status<400:
+            if diagnostics:
+                diagnostics.search_failed=True
+                diagnostics.add("Roster sök-POST: omdirigering blockerad (HTTP "+str(status)+")")
+            return route.abort()
+        if diagnostics:
+            if status>=400:
+                diagnostics.search_failed=True
+                diagnostics.add("Roster sök-POST: HTTP "+str(status))
+                if status in (403,429):diagnostics.denial=status
+        # No synthetic data and no modified CORS or security response headers.
+        return route.fulfill(response=response)
+    except Exception as exc:
+        if diagnostics:
+            diagnostics.search_failed=True
+            diagnostics.add("Roster sök-POST: "+type(exc).__name__)
+        try:route.abort()
+        except Exception:pass
+    finally:
+        if response is not None:
+            try:response.dispose()
+            except Exception:pass
 ROSTER_CARD="rs-public-meeting-browser-item"
 ROSTER_EMPTY="No competitions match your search criteria"
 ROSTER_TIMEOUT=60000
@@ -44,7 +101,17 @@ def diagnostic_target(url):
 
 class BrowserDiagnostics:
     """Bounded diagnostics: static public route only; no queries, headers or body data."""
-    def __init__(self):self.messages=[];self.denial=None;self.blocked_posts=[]
+    def __init__(self,require_search_response=False):
+        self.messages=[];self.denial=None;self.blocked_posts=[]
+        self.require_search_response=require_search_response
+        self.search_successes=0
+        self.begin_list()
+    def begin_list(self):
+        self.search_attempted=False;self.search_status=None;self.search_failed=False
+    def empty_confirmed(self):
+        if self.require_search_response:
+            return self.search_status is not None and 200<=self.search_status<300 and not self.search_failed
+        return not self.blocked_posts and not any(re.search(r"(?:xhr|fetch|JavaScript-fel)",m,re.I) for m in self.messages)
     def add(self,msg):
         if msg not in self.messages and len(self.messages)<10:self.messages.append(msg)
     def blocked(self,req,reason):
@@ -53,12 +120,18 @@ class BrowserDiagnostics:
             if req.method=="POST" and req.resource_type in ("xhr","fetch"):
                 target=diagnostic_target(req.url)
                 if target not in self.blocked_posts and len(self.blocked_posts)<10:self.blocked_posts.append(target)
+                if req.url==ROSTER_SEARCH_URL:self.search_failed=True
     def response(self,resp):
         req=resp.request
+        if getattr(req,"url",None)==ROSTER_SEARCH_URL and req.method=="POST":
+            self.search_status=resp.status
+            if 200<=resp.status<300:self.search_successes+=1
+            else:self.search_failed=True
         if req.resource_type in ("document","script","xhr","fetch") and resp.status>=400:
             self.add(f"HTTP {resp.status} ({req.resource_type})")
             if resp.status in (403,429):self.denial=resp.status
     def failed(self,req):
+        if getattr(req,"url",None)==ROSTER_SEARCH_URL and req.method=="POST":self.search_failed=True
         if req.resource_type in ("document","script","xhr","fetch"):
             failure=req.failure or ""
             # Only error codes, never URLs or response contents.
@@ -66,7 +139,8 @@ class BrowserDiagnostics:
             if m and m[0]!="net::ERR_BLOCKED_BY_CLIENT":self.add(m[0]+" ("+req.resource_type+")")
     def suffix(self):
         posts=(" Blockerade POST-destinationer: "+"; ".join(self.blocked_posts)+".") if self.blocked_posts else ""
-        return posts+((" Diagnos: "+"; ".join(self.messages)) if self.messages else "")
+        search=(" Publik sök-POST: HTTP "+str(self.search_status)+".") if self.search_status is not None else ""
+        return search+posts+((" Diagnos: "+"; ".join(self.messages)) if self.messages else "")
     def check(self):
         if self.denial:raise ImportErrorDetail(f"Roster: HTTP {self.denial}. Leverantörens åtkomstbegränsning respekteras."+self.suffix())
 
@@ -86,6 +160,8 @@ def browser_page(client,domain,diagnostics=None):
             ctx=browser.new_context(user_agent=AGENT,locale="en-US",timezone_id="Europe/Stockholm",service_workers="block",accept_downloads=False)
             def route(r):
                 u=urlsplit(r.request.url)
+                if roster_search_request(r.request,domain):
+                    return forward_roster_search(r,diagnostics)
                 allowed=u.scheme=="https" and (u.hostname==domain or (u.hostname or "").endswith("."+domain)) and not u.username and not u.password
                 if not allowed or r.request.method not in ("GET","HEAD","OPTIONS") or r.request.resource_type in ("image","font","media"):
                     if diagnostics:diagnostics.blocked(r.request,"extern värd" if not allowed else "metod eller resurstyp")
@@ -183,6 +259,7 @@ def roster_read_list(p,client,start,end,diag):
     url=roster_list_url(start,end)
     if not client.robot.can_fetch(AGENT,url):raise ImportErrorDetail("Roster: robots.txt tillåter inte den filtrerade kalendern")
     stage="navigation"
+    diag.begin_list()
     try:
         resp=p.goto(url,wait_until="domcontentloaded",timeout=ROSTER_TIMEOUT)
         if resp and resp.status>=400:
@@ -213,7 +290,7 @@ def roster_read_list(p,client,start,end,diag):
         cards=p.locator(ROSTER_CARD).evaluate_all(r"""els=>els.map(e=>({name:e.querySelector('.meeting-name')?.textContent.trim()||'',date:e.querySelector('.date-time')?.textContent.trim()||'',country:e.querySelector('.country')?.textContent.trim()||'',cancelled:!!e.querySelector('.cancelled')||/\bCANCELED\b/i.test(e.innerText)}))""")
         if not cards:
             if p.get_by_text(ROSTER_EMPTY,exact=True).is_visible():
-                if diag.blocked_posts or any(re.search(r"(?:xhr|fetch|JavaScript-fel)",m,re.I) for m in diag.messages):
+                if not diag.empty_confirmed():
                     raise ImportErrorDetail("Roster: tomt resultat samtidigt som dataanrop eller JavaScript gav fel; kan inte verifiera noll träffar."+diag.suffix())
                 return [],False
             raise ImportErrorDetail("Roster: resultatlistan saknar både tävlingskort och bekräftat tomt resultat")
@@ -276,7 +353,7 @@ def roster_read_details(p,c,diag):
     return dict(code=code,name=c["name"],date=c["start"].isoformat(),classes=classes,url=url,meta={"city":city,"organizer":organizer,"countryShort":"SWE","endDate":c["end"].isoformat(),"lastOrdinaryEntry":ordinary,"lastLateEntry":None,"urlEntry":url,"issue":issue,"program_incomplete":not bool(classes)}),program_issue
 
 def roster_items(client,today):
-    items=[];notes=[];errors=0;diag=BrowserDiagnostics()
+    items=[];notes=[];errors=0;diag=BrowserDiagnostics(require_search_response=True)
     with browser_page(client,"rosterathletics.com",diag) as p:
         delay=max(1.0,client.robot.crawl_delay(AGENT) or client.robot.crawl_delay("*") or 0)
         if delay>60:raise ImportErrorDetail("Roster: robots.txt kräver längre intervall än importen stödjer")
@@ -312,5 +389,6 @@ def roster_items(client,today):
                 errors+=1
                 if len(notes)<6:notes.append("Tävlingskort kunde inte läsas: "+(str(exc) if isinstance(exc,ImportErrorDetail) else type(exc).__name__))
         notes.append(f"{len(items)} tävlingar med lästa detalj-ID; {missing_program} behöver kompletterat grenprogram")
+        notes.append(f"{diag.search_successes} lyckade publika sök-POST (HTTP 2xx); sessionsåterställning och övriga POST blockeras")
         if errors and diag.messages:notes.append(diag.suffix().strip())
     return items,notes,errors

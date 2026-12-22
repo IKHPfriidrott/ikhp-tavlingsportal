@@ -510,3 +510,50 @@ Test: python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py t
 över eftersom Chromium-binären saknas. Ingen liveimport på Render
 är verifierad. Diagnostikversionen är avsedd att identifiera
 det blockerade anropet, inte att påstå att importen är löst.
+
+## Version 28 – tillåt exakt Roster-sökning
+
+Version 27:s Render-logg identifierade två blockerade POST-destinationer:
+
+- https://api.meets.rosterathletics.com/api/public/meeting/search/v2
+- https://api.meets.rosterathletics.com/api/auth/session-restore
+
+Den första är anropet som den publika tävlingssidan gör för sin
+sökning. Version 28 tillåter endast POST till exakt den första URL:en,
+utan extra sökväg eller query, från den publika tävlingslistan på
+meets.rosterathletics.com. Endast XHR/fetch med begränsad nyttolast,
+utan Authorization-header, godtas. Den befintliga, utloggade
+Chromium-sidan gör anropet; portalen gissar inte API-payload eller
+skickar klubbens registreringar.
+
+Playwright vidarebefordrar anropet en gång med max_redirects=0 och
+max_retries=0. Svaret lämnas tillbaka utan ändring. Omdirigering,
+HTTP 403/429 och nätverksfel respekteras; ingen spärr hos leverantören
+kringgås. Sessionsåterställning, Googles externa inloggningsskript
+och alla övriga POST-anrop förblir blockerade. Inga privata API:er
+eller åtkomstuppgifter används. Aktivera bara importen när leverantörens
+villkor tillåter denna användning. Inget officiellt avtal för en
+publik kalender-API har verifierats.
+
+Sökstatus skiljer den faktiska sökningens HTTP-svar från den
+avsiktligt blockerade sessionsåterställningen. En utebliven
+tävlingslista bekräftas inte som noll träffar om sök-POST saknar
+lyckat HTTP-svar. Efter en synk visas antal lyckade sök-POST och
+antal lästa/nya/uppdaterade/överhoppade tävlingar.
+
+Vid uppgradering från v27: behåll Render Build Command, miljövariabler
+och databas. ROSTER_HTML_SYNC=1, WEB_JS_RENDER=1 och
+PLAYWRIGHT_BROWSERS_PATH=0 används som tidigare. Tremånadersgräns,
+svensk plats, dubblettkontroll, manuell granskning, och förbud mot
+extern anmälningsinskickning kvarstår.
+
+Test:
+python -m unittest -q test_easyrecord.py test_webcalendar.py test_v23.py test_v24.py test_v25.py test_v26.py test_v27.py test_v28.py
+
+52 ordinarie tester godkända, inklusive exakt sök-URL, vägrad
+sessionsåterställning, främmande ursprung, autentisering, omdirigeringar,
+HTTP-fel och korrekt hantering av tom lista. En separat lokal Chromium-
+testklass hoppades över eftersom Chromium-binär saknades i testmiljön.
+Liveanrop och hela synkflödet på Render återstår att verifiera.
+Om ett nytt fel uppstår, skicka hela statusmeddelandet; särskilt
+HTTP-status för publik sök-POST och eventuell ny blockerad destination.
